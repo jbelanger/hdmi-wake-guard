@@ -1,0 +1,43 @@
+import Cocoa
+import Foundation
+
+let args = Array(CommandLine.arguments.dropFirst())
+
+if args.contains("--help") || args.contains("-h") {
+    print("""
+    hdmi-wake-guard — Automatic recovery for stuck HDMI 2.0 wakes on Apple Silicon
+
+    Usage:
+      hdmi-wake-guard            Run menu-bar agent (default)
+      hdmi-wake-guard --check    Inspect external DisplayPort EventLogs and exit (code 2 if storm active)
+      hdmi-wake-guard --bounce   Run Step 1 refresh-rate mode bounce now and exit
+      hdmi-wake-guard --help     Show this help
+    """)
+    exit(0)
+}
+
+if args.contains("--check") {
+    let analyses = StormDetector.scanAllPorts()
+    if analyses.isEmpty {
+        print("No active external DisplayPort/HDMI ports found.")
+        exit(0)
+    }
+    var anyStorm = false
+    for a in analyses {
+        if a.storm { anyStorm = true }
+        let label = a.productName ?? a.portName
+        print("\(label) [\(a.portName)]: storm=\(a.storm) reason=\(a.reason) irqs=\(a.irqCount) pairs=\(a.doublePairOffsetsSec)")
+    }
+    exit(anyStorm ? 2 : 0)
+}
+
+if args.contains("--bounce") {
+    let ok = RecoveryEngine.bounceExternalDisplayModes(holdSeconds: 2.5) { print($0) }
+    exit(ok ? 0 : 1)
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
