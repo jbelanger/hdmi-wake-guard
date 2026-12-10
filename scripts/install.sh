@@ -47,7 +47,13 @@ cat > "$PLIST_DEST" <<EOF
 </plist>
 EOF
 
-launchctl bootout "gui/$UID_NUM/com.hdmi-wake-guard.agent" 2>/dev/null || true
+if launchctl print "gui/$UID_NUM/com.hdmi-wake-guard.agent" >/dev/null 2>&1; then
+  launchctl bootout "gui/$UID_NUM/com.hdmi-wake-guard.agent" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    launchctl print "gui/$UID_NUM/com.hdmi-wake-guard.agent" >/dev/null 2>&1 || break
+    sleep 0.2
+  done
+fi
 launchctl bootstrap "gui/$UID_NUM" "$PLIST_DEST"
 
 echo "Installed and started com.hdmi-wake-guard.agent"
