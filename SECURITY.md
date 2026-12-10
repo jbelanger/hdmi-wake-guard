@@ -5,7 +5,7 @@
 ## What the App Does (and Does Not Do)
 
 - **Zero network access:** The app never opens network sockets, sends telemetry, checks for updates, or connects to the internet.
-- **Zero third-party dependencies:** Built strictly against Apple's built-in macOS frameworks (`Cocoa`, `Carbon`, `CoreGraphics`, `IOKit`, `ServiceManagement`) from ~950 lines of plain Swift in [`Sources/`](Sources/).
+- **Zero third-party dependencies:** Built strictly against Apple's built-in macOS frameworks (`Cocoa`, `Carbon`, `CoreGraphics`, `IOKit`, `ServiceManagement`) from ~1,400 lines of plain Swift in [`Sources/`](Sources/).
 - **No elevated privileges or privacy permissions:** Runs as a standard user app or user-level LaunchAgent. It does **not** use `sudo`, root privileges, kernel extensions, Accessibility, Input Monitoring, Screen Recording, or Full Disk Access permissions.
 - **Notarized releases or build from source:** Prebuilt `.app` zips on GitHub Releases are compiled from this repository with Hardened Runtime, signed with an Apple Developer ID certificate (`39A66QB723`), and notarized by Apple. You can also inspect the source and compile locally with `make install` or `make app`.
 
@@ -13,9 +13,9 @@
 
 - **Hardware inspection (read-only):** Reads `AppleDCPDPTXRemotePortUFP` properties via `IOKit` to detect HDMI wake IRQ storms.
 - **Wake & shortcut hooks:** Subscribes to `NSWorkspace` display/system wake notifications and registers a single Carbon hotkey (`⌃⌥⌘R`) for manual display recovery.
-- **Login item & migration (`.app` builds):** Uses Apple's built-in `SMAppService.mainApp` only when the user checks **Start at Login** (manageable in **System Settings → General → Login Items**). If an older Terminal LaunchAgent (`com.hdmi-wake-guard.agent`) is present when opening the `.app`, it prompts before invoking `/bin/launchctl bootout` to replace it.
+- **Login item, single-instance & migration (`.app` builds):** Uses Apple's built-in `SMAppService.mainApp` only when the user checks **Start at Login** (manageable in **System Settings → General → Login Items**). Uses `NSRunningApplication`, a local advisory `flock` lockfile, and `DistributedNotificationCenter` (`com.hdmi-wake-guard.showMenu`) to prevent duplicate menu-bar icons and offer clean replacement of older copies. If an older Terminal LaunchAgent (`com.hdmi-wake-guard.agent`) is present when opening the `.app`, it prompts before invoking `/bin/launchctl bootout` to replace it.
 - **Display recovery:**
-  - Step 1 calls `CoreGraphics` (`CGCompleteDisplayConfiguration(..., .forSession)`) to bounce refresh rate temporarily without modifying permanent display preferences.
+  - Step 1 calls `CoreGraphics` (`CGCompleteDisplayConfiguration(..., .forSession)`) to bounce refresh rate temporarily (or fall back to a temporary lower resolution on single-refresh-rate monitors) without modifying permanent display preferences.
   - Step 2 fallback (only if Step 1 does not clear an active storm) invokes `/usr/bin/pmset displaysleepnow` and `/usr/bin/caffeinate -u -t 5`.
 - **Optional sound:** When **Sound on Recovery** is explicitly enabled by the user, plays macOS built-in system sounds (`Glass` / `Basso`) via `NSSound`.
 - **Files written on disk (all inside your home directory):**

@@ -10,7 +10,7 @@ if args.contains("--help") || args.contains("-h") {
     Usage:
       hdmi-wake-guard            Run menu-bar agent (default)
       hdmi-wake-guard --check    Inspect external DisplayPort EventLogs and exit (code 2 if storm active)
-      hdmi-wake-guard --bounce   Run Step 1 refresh-rate mode bounce now and exit
+      hdmi-wake-guard --bounce   Run Step 1 mode bounce (refresh rate or resolution fallback) and exit
       hdmi-wake-guard --help     Show this help
     """)
     exit(0)
@@ -26,7 +26,8 @@ if args.contains("--check") {
     for a in analyses {
         if a.storm { anyStorm = true }
         let label = a.productName ?? a.portName
-        print("\(label) [\(a.portName)]: storm=\(a.storm) reason=\(a.reason) irqs=\(a.irqCount) pairs=\(a.doublePairOffsetsSec)")
+        let dims = (a.maxWidth != nil && a.maxHeight != nil) ? " max=\(a.maxWidth!)x\(a.maxHeight!)" : ""
+        print("\(label) [\(a.portName)\(dims)]: storm=\(a.storm) reason=\(a.reason) irqs=\(a.irqCount) pairs=\(a.doublePairOffsetsSec)")
     }
     exit(anyStorm ? 2 : 0)
 }

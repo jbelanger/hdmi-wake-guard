@@ -17,9 +17,9 @@ app:
 release:
 	./scripts/package-release.sh
 
-test: Sources/StormDetector.swift Tests/StormDetectorTests.swift
+test: Sources/StormDetector.swift Sources/RecoveryEngine.swift Tests/StormDetectorTests.swift
 	@mkdir -p build
-	swiftc -framework Foundation -framework IOKit Sources/StormDetector.swift Tests/StormDetectorTests.swift -o build/storm-tests
+	swiftc -framework Foundation -framework IOKit -framework Cocoa -framework CoreGraphics Sources/StormDetector.swift Sources/RecoveryEngine.swift Tests/StormDetectorTests.swift -o build/storm-tests
 	./build/storm-tests
 
 install: build

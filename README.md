@@ -8,8 +8,8 @@ If you use an Apple Silicon Mac (M1 / M2 / M3 / M4—especially a MacBook in clo
 
 - **Silent on normal wakes** — does nothing when your monitor wakes up normally (zero flicker, no constant background polling).
 - **Works even on the lock screen** — recovers automatically before you unlock or touch a cable.
-- **No moved windows** — keeps your exact screen resolution so your windows stay put.
-- **Simple & transparent** — ~950 lines of plain Swift, zero third-party libraries, zero network access, and no special macOS Accessibility or Screen Recording permissions required ([security details](SECURITY.md)).
+- **No moved windows (where supported)** — bounces refresh rate at your exact resolution first so windows stay put; automatically falls back to a quick resolution bounce on single-refresh-rate monitors.
+- **Simple & transparent** — ~1,400 lines of plain Swift, zero third-party libraries, zero network access, and no special macOS Accessibility or Screen Recording permissions required ([security details](SECURITY.md)).
 
 ---
 
@@ -131,27 +131,28 @@ Captured directly from `AppleDCPDPTXRemotePortUFP` (`M4 Pro` + `Plugable TBT4-UD
 ### Two-step recovery pipeline
 `hdmi-wake-guard` listens for `screensDidWakeNotification` / `didWakeNotification` and reads `AppleDCPDPTXRemotePortUFP` directly via native `IOKit` at `+5.5 s` and `+9.5 s`:
 
-1. **Step 1 — Cross-340 MHz refresh-rate bounce (e.g., `85 Hz → 30 Hz → 85 Hz`):**
-   - Temporarily switches the storming external display to its lowest refresh rate at **identical logical + pixel resolution** (`< 340 MHz` pixel clock, turning HDMI 2.0 SCDC scrambling and 1:40 TMDS clock ratio **OFF**) for 2.5 s, then restores the original mode (forcing a fresh SCDC scrambling **ON** / 1:40 clock commit).
-   - Uses `CGCompleteDisplayConfiguration(..., .forSession)` so permanent display settings are never modified and **no windows move or resize**.
+1. **Step 1 — Cross-340 MHz mode bounce (e.g., `85 Hz → 30 Hz → 85 Hz`, with resolution fallback):**
+   - Temporarily switches the storming external display(s) to their lowest refresh rate at **identical logical + pixel resolution** (`< 340 MHz` pixel clock, turning HDMI 2.0 SCDC scrambling and 1:40 TMDS clock ratio **OFF**) for 2.5 s, then restores the original mode (forcing a fresh SCDC scrambling **ON** / 1:40 clock commit).
+   - If a display exposes only one refresh rate at its current resolution, Step 1 automatically falls back to a lower standard CEA/VESA hardware timing (such as `1920×1080` or `1280×720`) for 2.5 s and restores the original mode.
+   - Uses `CGCompleteDisplayConfiguration(..., .forSession)` so permanent display settings are never modified and **no windows move or resize** during refresh-rate bounces.
    - Works even on the lock screen without dropping DisplayPort.
 2. **Step 2 fallback — DisplayPort link cycle:**
-   - Only runs if new double-IRQ pairs are still firing 6 s after Step 1 (or if the monitor has no alternate refresh rate at native resolution).
+   - Only runs if new double-IRQ pairs are still firing 6 s after Step 1 (or if no alternate refresh rate or resolution is available).
    - Runs `pmset displaysleepnow` → 4.5 s → `caffeinate -u -t 5` to force a full `LaneCount = 0 → HBR3` link teardown and re-train.
 3. **Safety cap:** Stops after one pass with a 90 s cooldown so it can never loop.
 
 ### Developer build, tests & CLI flags
 ```bash
-make test                          # Run StormDetector unit tests
+make test                          # Run StormDetector + RecoveryEngine unit tests
 make build                         # Compile build/hdmi-wake-guard
 ./build/hdmi-wake-guard --check    # Print live DCP EventLog storm state (exit code 2 if storming)
-./build/hdmi-wake-guard --bounce   # Run Step 1 refresh-rate bounce immediately
+./build/hdmi-wake-guard --bounce   # Run Step 1 mode bounce (refresh rate or resolution fallback) immediately
 ```
 
 ### Scope & Limitations
 - **Apple Silicon only for automatic detection:** Intel Macs do not have Apple DCP (`AppleDCPDPTXRemotePortUFP`), though manual `--bounce` / `⌃⌥⌘R` still works via CoreGraphics.
 - **Targeted detector (zero false positives):** Only auto-triggers on the trained-DP + downstream double-IRQ storm signature. Monitors whose DisplayPort link fails to train (`LaneCount = 0`) or that drop HPD silently without IRQ retries won't auto-trigger (you can still press `⌃⌥⌘R` manually).
-- **Single-refresh-rate monitors:** If a monitor exposes only one refresh rate at native resolution, Step 1 is skipped and recovery automatically falls back to Step 2 (`pmset` DP link cycle).
+- **Single-refresh-rate monitors:** Monitors that only expose one refresh rate at their current resolution automatically use the Step 1 resolution-bounce fallback (e.g., `2560×1440 → 1920×1080 → 2560×1440`), which may briefly nudge windows on that screen while recovering.
 
 </details>
 

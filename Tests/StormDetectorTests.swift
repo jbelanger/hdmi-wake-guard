@@ -127,6 +127,110 @@ enum StormDetectorTests {
         )
         assertEq(StormDetector.analyze(port: postStillStorming, sinceEventTime: baselineTicks, timebase: tb24MHz).storm, true, "new double-IRQ pair after baseline must register as still storming")
 
-        print("ALL 7 StormDetector unit tests PASSED.")
+        // 8. ModeBounce Tier 1: refresh-rate bounce wins when an alternate rate exists (picks lowest Hz)
+        let orig120 = DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 120.0)
+        let modesMultiHz = [
+            DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60.0),
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 120.0),
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 75.0),
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 60.0),
+        ]
+        assertEq(
+            RecoveryEngine.chooseBounceMode(original: orig120, candidates: modesMultiHz),
+            ModeBounceChoice(index: 3, strategy: .refreshRate),
+            "must prefer lowest refresh rate at identical resolution"
+        )
+
+        // 9. ModeBounce Tier 2a (FamousSAS case): single-Hz 1440p monitor skips GPU-scaled 2048x1152 and picks 1920x1080 1x @ lowest Hz
+        let origSingleHz1440 = DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 60.0)
+        let modesSingleHz1440 = [
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 60.0),
+            DisplayModeDescriptor(width: 2048, height: 1152, pixelWidth: 2048, pixelHeight: 1152, refreshRate: 60.0),
+            DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60.0), // HiDPI
+            DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 120.0),
+            DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60.0),
+            DisplayModeDescriptor(width: 1280, height: 720, pixelWidth: 1280, pixelHeight: 720, refreshRate: 60.0),
+        ]
+        assertEq(
+            RecoveryEngine.chooseBounceMode(original: origSingleHz1440, candidates: modesSingleHz1440),
+            ModeBounceChoice(index: 4, strategy: .resolution),
+            "single-Hz 1440p must fall back to non-HiDPI 1920x1080 at lowest refresh rate"
+        )
+
+        // 10. ModeBounce Tier 2a: 4K HiDPI scaled to "Looks like 2560x1440" (px 5120x2880) drops to 1920x1080 1x
+        let orig4KScaled = DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60.0)
+        let modes4K = [
+            orig4KScaled,
+            DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60.0),
+            DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60.0),
+        ]
+        assertEq(
+            RecoveryEngine.chooseBounceMode(original: orig4KScaled, candidates: modes4K),
+            ModeBounceChoice(index: 2, strategy: .resolution),
+            "HiDPI 4K single-Hz must pick non-HiDPI 1920x1080 to drop wire clock"
+        )
+
+        // 11. ModeBounce Tier 2a: single-Hz 1080p falls back to 1280x720
+        let orig1080 = DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60.0)
+        let modes1080 = [
+            orig1080,
+            DisplayModeDescriptor(width: 1600, height: 900, pixelWidth: 1600, pixelHeight: 900, refreshRate: 60.0),
+            DisplayModeDescriptor(width: 1280, height: 720, pixelWidth: 1280, pixelHeight: 720, refreshRate: 60.0),
+        ]
+        assertEq(
+            RecoveryEngine.chooseBounceMode(original: orig1080, candidates: modes1080),
+            ModeBounceChoice(index: 2, strategy: .resolution),
+            "single-Hz 1080p must prefer CEA-861 1280x720"
+        )
+
+        // 12. ModeBounce Tier 2a: portrait single-Hz 1440x2560 picks portrait 1080x1920
+        let origPortrait = DisplayModeDescriptor(width: 1440, height: 2560, pixelWidth: 1440, pixelHeight: 2560, refreshRate: 60.0)
+        let modesPortrait = [
+            origPortrait,
+            DisplayModeDescriptor(width: 1080, height: 1920, pixelWidth: 1080, pixelHeight: 1920, refreshRate: 60.0),
+            DisplayModeDescriptor(width: 720, height: 1280, pixelWidth: 720, pixelHeight: 1280, refreshRate: 60.0),
+        ]
+        assertEq(
+            RecoveryEngine.chooseBounceMode(original: origPortrait, candidates: modesPortrait),
+            ModeBounceChoice(index: 1, strategy: .resolution),
+            "portrait single-Hz 1440p must pick portrait 1080x1920"
+        )
+
+        // 13. ModeBounce: returns nil only when no alternate refresh rate OR usable resolution exists
+        let modesOnlyOne = [orig1080]
+        assertEq(
+            RecoveryEngine.chooseBounceMode(original: orig1080, candidates: modesOnlyOne),
+            nil,
+            "single mode with no alternatives must return nil"
+        )
+
+        // 14. Multi-monitor targeting: display name matching handles identical twin suffixes
+        assertEq(RecoveryEngine.displayNameMatches(screenName: "LG ULTRAGEAR", productName: "LG ULTRAGEAR"), true, "exact name match")
+        assertEq(RecoveryEngine.displayNameMatches(screenName: "LG ULTRAGEAR (1)", productName: "LG ULTRAGEAR"), true, "duplicate twin suffix match")
+        assertEq(RecoveryEngine.displayNameMatches(screenName: "LG ULTRAGEAR PLUS", productName: "LG ULTRAGEAR"), false, "different model must not false-match")
+
+        // 15. Multi-monitor targeting: selects union of all storming ports (by name + HiDPI native fallback), manual targets all
+        let disp2 = OnlineDisplayInfo(id: 2, name: "DELL U2723QE", width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, nativePixelWidth: 3840, nativePixelHeight: 2160)
+        let disp4 = OnlineDisplayInfo(id: 4, name: "LG ULTRAGEAR", width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, nativePixelWidth: 2560, nativePixelHeight: 1440)
+        let stormLG = StormAnalysis(storm: true, portName: "p1", productName: "LG ULTRAGEAR", maxWidth: 2560, maxHeight: 1440, reason: "late", irqCount: 3, doublePairOffsetsSec: [4.4], lastEventTime: 100)
+        let stormDellNoName = StormAnalysis(storm: true, portName: "p2", productName: nil, maxWidth: 3840, maxHeight: 2160, reason: "late", irqCount: 3, doublePairOffsetsSec: [4.8], lastEventTime: 100)
+
+        assertEq(
+            RecoveryEngine.selectTargetDisplays(displays: [disp2, disp4], stormingPorts: [stormLG]),
+            [4],
+            "single storming port must target matching display by name"
+        )
+        assertEq(
+            RecoveryEngine.selectTargetDisplays(displays: [disp2, disp4], stormingPorts: [stormLG, stormDellNoName]),
+            [4, 2],
+            "multiple storming ports must target union including HiDPI display matched via native dims"
+        )
+        assertEq(
+            RecoveryEngine.selectTargetDisplays(displays: [disp2, disp4], stormingPorts: []),
+            [2, 4],
+            "manual recovery (empty stormingPorts) must target all online external displays"
+        )
+
+        print("ALL 15 unit tests (StormDetector + RecoveryEngine) PASSED.")
     }
 }

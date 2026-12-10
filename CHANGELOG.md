@@ -10,6 +10,19 @@ All notable changes to `hdmi-wake-guard` are documented here.
 
 ---
 
+## v1.1.2 — 2026-12-10
+
+### Added
+- **Resolution-bounce fallback for single-refresh-rate monitors:** Monitors that only expose one refresh rate at their current resolution (e.g., 60 Hz-only 1440p/4K displays) now fall back to a temporary lower hardware timing bounce (such as `1920×1080` or `1280×720`, orientation-aware for portrait displays) and restore the original mode after 2.5 s. Multi-refresh-rate monitors continue using refresh-rate bounce first so windows don't shift.
+- **Better diagnostics & version visibility:** Added version to the menu-bar tooltip and startup log, display names + HiDPI pixel dimensions + `[refresh-rate]`/`[resolution]` strategy in mode-bounce logs, and `max=WxH` in `--check`.
+
+### Fixed
+- **Multi-monitor targeting:** Auto-recovery now handles **all** storming ports (not just the first), matches ports to displays via `NSScreen.localizedName` (including `"Name (1)"` twin suffixes) with a HiDPI-safe native resolution fallback, and manual recovery (`⌃⌥⌘R` / menu) always bounces all online external displays. Added per-display fallback restore if a combined CoreGraphics restore fails.
+- **Upgrading over older `.app` versions:** Layered `NSRunningApplication` bundle-ID detection with the `flock` lockfile so launching a new copy while an older copy (such as `v1.1.0`) is running prompts to replace it cleanly instead of showing two menu-bar icons. Reopening the already-running `.app` pops open its menu bar dropdown.
+- **Start at Login path guard:** Prompts to move the app to `/Applications` if enabled while running from `~/Downloads` as well as Gatekeeper App Translocation paths.
+
+---
+
 ## v1.1.1 — 2026-12-10
 
 ### Fixed

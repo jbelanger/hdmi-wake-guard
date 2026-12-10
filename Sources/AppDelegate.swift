@@ -18,6 +18,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Bundle.main.bundleURL.pathExtension == "app"
     }
 
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "cli"
+    }
+
+    private static let showMenuNotification = Notification.Name("com.hdmi-wake-guard.showMenu")
+
     private let prefs = UserDefaults(suiteName: "com.hdmi-wake-guard.agent") ?? .standard
     private let soundPrefKey = "soundOnRecovery"
     private let logURL: URL
@@ -86,18 +92,116 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NSApp.terminate(nil)
                 return
             }
+
+            switch checkOtherRunningAppInstances() {
+            case .proceed:
+                break
+            case .replaced:
+                lockRetries = 15
+            case .cancel:
+                NSApp.terminate(nil)
+                return
+            }
         }
         if !acquireInstanceLock(retries: lockRetries) {
-            log("Another hdmi-wake-guard instance is already running; exiting")
+            log("Another hdmi-wake-guard instance holds lock; exiting")
+            if isBundledApp {
+                let alert = NSAlert()
+                alert.messageText = "HDMI Wake Guard is already running"
+                alert.informativeText = "Another copy of HDMI Wake Guard is already running in your menu bar. Quit it from the menu bar before launching a different copy."
+                alert.alertStyle = .informational
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
             NSApp.terminate(nil)
             return
         }
         setupMenuBar()
         registerHotKey()
         registerWakeObservers()
+        if isBundledApp {
+            DistributedNotificationCenter.default().addObserver(
+                self,
+                selector: #selector(onShowMenuPing),
+                name: Self.showMenuNotification,
+                object: nil
+            )
+        }
         let ports = StormDetector.readExternalPorts()
         let desc = ports.map { "\($0.productName ?? $0.portName)" }.joined(separator: ", ")
-        log("hdmi-wake-guard started (auto-recover=ON, sound=\(soundOnRecovery ? "ON" : "OFF"), hotkey=⌃⌥⌘R, external ports: \(desc.isEmpty ? "none" : desc))")
+        log("hdmi-wake-guard v\(appVersion) started (mode=\(isBundledApp ? "app" : "cli"), auto-recover=ON, sound=\(soundOnRecovery ? "ON" : "OFF"), hotkey=⌃⌥⌘R, external ports: \(desc.isEmpty ? "none" : desc))")
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        statusItem?.button?.performClick(nil)
+        return false
+    }
+
+    @objc private func onShowMenuPing(_ note: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            self?.statusItem?.button?.performClick(nil)
+        }
+    }
+
+    private enum OtherAppCheckResult {
+        case proceed
+        case replaced
+        case cancel
+    }
+
+    /// Detects other running bundled instances (including older versions like v1.1.0 that did not
+    /// use the lockfile). Same path -> pop open the existing menu; different path -> offer to replace.
+    private func checkOtherRunningAppInstances() -> OtherAppCheckResult {
+        guard let bid = Bundle.main.bundleIdentifier else { return .proceed }
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+            .filter { $0.processIdentifier != myPID && !$0.isTerminated }
+        guard !others.isEmpty else { return .proceed }
+
+        let myURL = Bundle.main.bundleURL.standardizedFileURL
+        let allSameLocation = others.allSatisfy { other in
+            guard let url = other.bundleURL?.standardizedFileURL else { return false }
+            return url == myURL
+        }
+
+        if allSameLocation {
+            DistributedNotificationCenter.default().postNotificationName(
+                Self.showMenuNotification,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+            log("Already running at \(myURL.path); signaled existing instance and exiting")
+            return .cancel
+        }
+
+        let alert = NSAlert()
+        alert.messageText = "HDMI Wake Guard is already running"
+        alert.informativeText = "Another copy of HDMI Wake Guard is currently running. Replace it with this copy (v\(appVersion)) so you don't end up with two menu-bar icons?"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Replace Running Copy")
+        alert.addButton(withTitle: "Quit")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            return .cancel
+        }
+
+        for app in others {
+            app.terminate()
+        }
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline && others.contains(where: { !$0.isTerminated }) {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        for app in others where !app.isTerminated {
+            app.forceTerminate()
+        }
+        let forceDeadline = Date().addingTimeInterval(0.5)
+        while Date() < forceDeadline && others.contains(where: { !$0.isTerminated }) {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        log("Replaced \(others.count) other running app instance(s)")
+        return .replaced
     }
 
     private func acquireInstanceLock(retries: Int) -> Bool {
@@ -173,7 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 btn.title = "HWG"
             }
-            btn.toolTip = "HDMI Wake Guard (Auto-recover stuck HDMI 2.0 wakes)"
+            btn.toolTip = "HDMI Wake Guard v\(appVersion) (Auto-recover stuck HDMI 2.0 wakes)"
         }
 
         let menu = NSMenu()
@@ -315,14 +419,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if skip { return }
 
         let analyses = StormDetector.scanAllPorts()
-        guard let storming = analyses.first(where: { $0.storm }) else {
+        let stormingPorts = analyses.filter { $0.storm }
+        guard !stormingPorts.isEmpty else {
             return
         }
 
         pendingCheck1?.cancel()
         pendingCheck2?.cancel()
-        log("STORM DETECTED [\(trigger)] on \(storming.productName ?? storming.portName): \(storming.reason) pairs=\(storming.doublePairOffsetsSec)")
-        executeRecovery(stormingPort: storming, manual: false)
+        let summary = stormingPorts
+            .map { "\($0.productName ?? $0.portName): \($0.reason) pairs=\($0.doublePairOffsetsSec)" }
+            .joined(separator: "; ")
+        log("STORM DETECTED [\(trigger)] on \(summary)")
+        executeRecovery(stormingPorts: stormingPorts, manual: false)
     }
 
     private func triggerManualRecovery(source: String) {
@@ -336,12 +444,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         log("Manual recovery triggered (\(source))")
         workQueue.async { [weak self] in
             guard let self = self else { return }
-            let storming = StormDetector.scanAllPorts().first(where: { $0.storm })
-            self.executeRecovery(stormingPort: storming, manual: true)
+            self.executeRecovery(stormingPorts: [], manual: true)
         }
     }
 
-    private func executeRecovery(stormingPort: StormAnalysis?, manual: Bool) {
+    private func executeRecovery(stormingPorts: [StormAnalysis], manual: Bool) {
         stateLock.lock()
         if isRecovering {
             stateLock.unlock()
@@ -361,7 +468,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         updateMenuStatus("Recovering external display...")
         let outcome = RecoveryEngine.runRecovery(
-            stormingPort: stormingPort,
+            stormingPorts: stormingPorts,
             manual: manual,
             onBeforeStep2: { [weak self] in
                 self?.stateLock.lock()
@@ -434,10 +541,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @available(macOS 13.0, *)
     @objc private func menuToggleStartAtLogin() {
         let service = SMAppService.mainApp
-        if service.status != .enabled && Bundle.main.bundlePath.contains("/AppTranslocation/") {
+        let path = Bundle.main.bundlePath
+        let downloadsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Downloads").path + "/"
+        if service.status != .enabled && (path.contains("/AppTranslocation/") || path.hasPrefix(downloadsDir)) {
             let alert = NSAlert()
             alert.messageText = "Move HDMI Wake Guard to Applications first"
-            alert.informativeText = "macOS is running this app from a temporary download location. Drag HDMI Wake Guard.app into your Applications folder, reopen it from there, and then enable Start at Login."
+            alert.informativeText = "Drag HDMI Wake Guard.app into your Applications folder, reopen it from there, and then enable Start at Login (so macOS doesn't block or break login startup from Downloads)."
             alert.alertStyle = .informational
             NSApp.activate(ignoringOtherApps: true)
             alert.runModal()
