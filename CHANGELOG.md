@@ -10,6 +10,15 @@ All notable changes to `hdmi-wake-guard` are documented here.
 
 ---
 
+## v1.1.1 — 2026-12-10
+
+### Fixed
+- Prevented duplicate menu-bar icons when switching between Terminal (`make install`) and `HDMI Wake Guard.app` via a shared single-instance lockfile (`~/Library/Caches/com.hdmi-wake-guard.lock`).
+- Added a one-click migration dialog when opening `HDMI Wake Guard.app` while an older Terminal LaunchAgent is still installed.
+- Added a clear prompt if **Start at Login** is clicked while macOS is running the app from a temporary Gatekeeper App Translocation path (before moving it to `/Applications`).
+
+---
+
 ## v1.1.0 — 2026-12-10
 
 ### Added

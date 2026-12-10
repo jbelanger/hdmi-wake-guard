@@ -9,16 +9,18 @@ If you use an Apple Silicon Mac (M1 / M2 / M3 / M4—especially a MacBook in clo
 - **Silent on normal wakes** — does nothing when your monitor wakes up normally (zero flicker, no constant background polling).
 - **Works even on the lock screen** — recovers automatically before you unlock or touch a cable.
 - **No moved windows** — keeps your exact screen resolution so your windows stay put.
-- **Simple & transparent** — ~860 lines of plain Swift, zero third-party libraries, zero network access, and no special macOS Accessibility or Screen Recording permissions required ([security details](SECURITY.md)).
+- **Simple & transparent** — ~950 lines of plain Swift, zero third-party libraries, zero network access, and no special macOS Accessibility or Screen Recording permissions required ([security details](SECURITY.md)).
 
 ---
 
 ## Easy Install (No Coding Needed)
 
 ### Option 1 — Download the App (Easiest, No Terminal)
-1. Download **`HDMI-Wake-Guard-1.1.0.zip`** from the **[Latest Release](https://github.com/jbelanger/hdmi-wake-guard/releases/latest)** *(signed with Apple Developer ID and notarized by Apple — no Gatekeeper warnings)*.
+1. Download **`HDMI-Wake-Guard-*.zip`** from the **[Latest Release](https://github.com/jbelanger/hdmi-wake-guard/releases/latest)** *(signed with Apple Developer ID and notarized by Apple — no Gatekeeper warnings)*.
 2. Unzip it, drag **HDMI Wake Guard.app** into your **Applications** folder, and double-click to open.
 3. Click the small monitor icon in your top menu bar and check **Start at Login**.
+
+*(Switching from an earlier Terminal install? Opening `HDMI Wake Guard.app` will offer to cleanly replace your older background LaunchAgent so you don't get two menu-bar icons.)*
 
 ### Option 2 — Build from Source in Terminal (3 Lines)
 Prefer to audit and compile it yourself? It builds directly on your Mac in a few seconds with no downloaded binaries:

@@ -1,5 +1,6 @@
 import Cocoa
 import Carbon
+import Darwin
 import Foundation
 import ServiceManagement
 
@@ -11,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var startAtLoginMenuItem: NSMenuItem?
     private var hotKeyRefRetry: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
+    private var lockFD: Int32 = -1
 
     private var isBundledApp: Bool {
         Bundle.main.bundleURL.pathExtension == "app"
@@ -73,14 +75,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if isBundledApp, let bid = Bundle.main.bundleIdentifier {
-            let myPID = ProcessInfo.processInfo.processIdentifier
-            let alreadyRunning = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
-                .contains { $0.processIdentifier != myPID }
-            if alreadyRunning {
+        var lockRetries = 1
+        if isBundledApp {
+            switch checkLegacyLaunchAgentIfNeeded() {
+            case .proceed:
+                break
+            case .migrated:
+                lockRetries = 15
+            case .cancel:
                 NSApp.terminate(nil)
                 return
             }
+        }
+        if !acquireInstanceLock(retries: lockRetries) {
+            log("Another hdmi-wake-guard instance is already running; exiting")
+            NSApp.terminate(nil)
+            return
         }
         setupMenuBar()
         registerHotKey()
@@ -88,6 +98,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let ports = StormDetector.readExternalPorts()
         let desc = ports.map { "\($0.productName ?? $0.portName)" }.joined(separator: ", ")
         log("hdmi-wake-guard started (auto-recover=ON, sound=\(soundOnRecovery ? "ON" : "OFF"), hotkey=⌃⌥⌘R, external ports: \(desc.isEmpty ? "none" : desc))")
+    }
+
+    private func acquireInstanceLock(retries: Int) -> Bool {
+        let cachesDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches", isDirectory: true)
+        try? FileManager.default.createDirectory(at: cachesDir, withIntermediateDirectories: true)
+        let lockPath = cachesDir.appendingPathComponent("com.hdmi-wake-guard.lock").path
+
+        for attempt in 0..<max(1, retries) {
+            let fd = open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+            if fd < 0 {
+                // If caches dir is unavailable, fail open rather than blocking launch
+                return true
+            }
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                lockFD = fd
+                return true
+            }
+            close(fd)
+            if attempt + 1 < retries {
+                Thread.sleep(forTimeInterval: 0.15)
+            }
+        }
+        return false
+    }
+
+    private enum LegacyAgentCheckResult {
+        case proceed
+        case migrated
+        case cancel
+    }
+
+    /// If the user previously installed via `make install` (LaunchAgent) and now opens the `.app`,
+    /// offer a one-click migration so they don't end up with two menu-bar icons.
+    private func checkLegacyLaunchAgentIfNeeded() -> LegacyAgentCheckResult {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let plistURL = home.appendingPathComponent("Library/LaunchAgents/com.hdmi-wake-guard.agent.plist")
+        guard FileManager.default.fileExists(atPath: plistURL.path) else {
+            return .proceed
+        }
+
+        let alert = NSAlert()
+        alert.messageText = "Replace older Terminal install?"
+        alert.informativeText = "HDMI Wake Guard is already installed as a background LaunchAgent from Terminal. Unload and replace it with this app so you don't get two menu-bar icons?"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Replace & Continue")
+        alert.addButton(withTitle: "Quit")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            return .cancel
+        }
+
+        let uid = getuid()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = ["bootout", "gui/\(uid)/com.hdmi-wake-guard.agent"]
+        try? p.run()
+        p.waitUntilExit()
+
+        try? FileManager.default.removeItem(at: plistURL)
+        let legacyAppDir = home.appendingPathComponent("Library/Application Support/hdmi-wake-guard")
+        try? FileManager.default.removeItem(at: legacyAppDir)
+        log("Migrated from legacy LaunchAgent to bundled app")
+        return .migrated
     }
 
     private func setupMenuBar() {
@@ -360,6 +434,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @available(macOS 13.0, *)
     @objc private func menuToggleStartAtLogin() {
         let service = SMAppService.mainApp
+        if service.status != .enabled && Bundle.main.bundlePath.contains("/AppTranslocation/") {
+            let alert = NSAlert()
+            alert.messageText = "Move HDMI Wake Guard to Applications first"
+            alert.informativeText = "macOS is running this app from a temporary download location. Drag HDMI Wake Guard.app into your Applications folder, reopen it from there, and then enable Start at Login."
+            alert.alertStyle = .informational
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+            return
+        }
         do {
             if service.status == .enabled {
                 try service.unregister()
