@@ -9,7 +9,7 @@ If you use an Apple Silicon Mac (M1 / M2 / M3 / M4—especially a MacBook in clo
 - **Silent on normal wakes** — does nothing when your monitor wakes up normally (zero flicker, no constant background polling).
 - **Works even on the lock screen** — recovers automatically before you unlock or touch a cable.
 - **No moved windows** — keeps your exact screen resolution so your windows stay put.
-- **Simple & transparent** — ~770 lines of plain Swift, zero third-party libraries, zero network access, and no special macOS Accessibility or Screen Recording permissions required.
+- **Simple & transparent** — ~800 lines of plain Swift, zero third-party libraries, zero network access, and no special macOS Accessibility or Screen Recording permissions required ([security details](SECURITY.md)).
 
 ---
 
@@ -45,9 +45,15 @@ Once you see **`Installed and started com.hdmi-wake-guard.agent`**, you can clos
 
 ---
 
-## How to Uninstall
+## How to Update or Uninstall
 
-Want to completely remove it? Open **Terminal** and run:
+**Update to the latest version** (see [CHANGELOG.md](CHANGELOG.md) for what’s new):
+
+```bash
+cd ~/hdmi-wake-guard && git pull && make install
+```
+
+**Completely uninstall:**
 
 ```bash
 cd ~/hdmi-wake-guard && make uninstall
