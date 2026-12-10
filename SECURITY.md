@@ -1,29 +1,29 @@
 # Security Policy
 
-`hdmi-wake-guard` is intentionally kept small, self-contained, and compiled locally from source so anyone can audit the entire codebase before installing it.
+`hdmi-wake-guard` is intentionally kept small and self-contained so anyone can audit the entire codebase before downloading a release or compiling it locally.
 
 ## What the App Does (and Does Not Do)
 
 - **Zero network access:** The app never opens network sockets, sends telemetry, checks for updates, or connects to the internet.
-- **Zero third-party dependencies:** Built strictly against Apple's built-in macOS frameworks (`Cocoa`, `Carbon`, `CoreGraphics`, `IOKit`) from ~800 lines of plain Swift in [`Sources/`](Sources/).
-- **No elevated privileges or privacy permissions:** Runs as a standard user-level LaunchAgent. It does **not** use `sudo`, root privileges, kernel extensions, Accessibility, Input Monitoring, Screen Recording, or Full Disk Access permissions.
-- **No prebuilt binaries distributed:** `make install` compiles directly from the Swift source files in this repository using Apple's local `swiftc`.
+- **Zero third-party dependencies:** Built strictly against Apple's built-in macOS frameworks (`Cocoa`, `Carbon`, `CoreGraphics`, `IOKit`, `ServiceManagement`) from ~860 lines of plain Swift in [`Sources/`](Sources/).
+- **No elevated privileges or privacy permissions:** Runs as a standard user app or user-level LaunchAgent. It does **not** use `sudo`, root privileges, kernel extensions, Accessibility, Input Monitoring, Screen Recording, or Full Disk Access permissions.
+- **Notarized releases or build from source:** Prebuilt `.app` zips on GitHub Releases are compiled from this repository with Hardened Runtime, signed with an Apple Developer ID certificate (`39A66QB723`), and notarized by Apple. You can also inspect the source and compile locally with `make install` or `make app`.
 
 ### System APIs, Binaries, and Paths Touched
 
 - **Hardware inspection (read-only):** Reads `AppleDCPDPTXRemotePortUFP` properties via `IOKit` to detect HDMI wake IRQ storms.
 - **Wake & shortcut hooks:** Subscribes to `NSWorkspace` display/system wake notifications and registers a single Carbon hotkey (`⌃⌥⌘R`) for manual display recovery.
+- **Login item (`.app` builds):** Uses Apple's built-in `SMAppService.mainApp` only when the user checks **Start at Login** (manageable in **System Settings → General → Login Items**).
 - **Display recovery:**
   - Step 1 calls `CoreGraphics` (`CGCompleteDisplayConfiguration(..., .forSession)`) to bounce refresh rate temporarily without modifying permanent display preferences.
   - Step 2 fallback (only if Step 1 does not clear an active storm) invokes `/usr/bin/pmset displaysleepnow` and `/usr/bin/caffeinate -u -t 5`.
 - **Optional sound:** When **Sound on Recovery** is explicitly enabled by the user, plays macOS built-in system sounds (`Glass` / `Basso`) via `NSSound`.
 - **Files written on disk (all inside your home directory):**
-  - `~/Library/Application Support/hdmi-wake-guard/hdmi-wake-guard` — locally compiled binary
-  - `~/Library/LaunchAgents/com.hdmi-wake-guard.agent.plist` — user login LaunchAgent
-  - `~/Library/Logs/hdmi-wake-guard.log` (plus `.stdout.log` / `.stderr.log`) — local diagnostics log (automatically capped at ~256 KB)
+  - `~/Library/Logs/hdmi-wake-guard.log` (plus `.stdout.log` / `.stderr.log` for LaunchAgent installs) — local diagnostics log (automatically capped at ~256 KB)
   - `~/Library/Preferences/com.hdmi-wake-guard.agent.plist` — `UserDefaults` preference for the optional recovery sound toggle
+  - *(Terminal `make install` only)* `~/Library/Application Support/hdmi-wake-guard/hdmi-wake-guard` and `~/Library/LaunchAgents/com.hdmi-wake-guard.agent.plist`
 
-Running `make uninstall` unloads the LaunchAgent and removes the installed binary and plist.
+Running `make uninstall` unloads the LaunchAgent and removes the installed binary and plist. For `.app` installs, uncheck **Start at Login**, quit the app, and move it to the Trash.
 
 ## Auditing Before You Install
 
@@ -33,7 +33,7 @@ All runtime logic lives in four Swift files plus the build/install scripts:
 - [`Sources/AppDelegate.swift`](Sources/AppDelegate.swift)
 - [`Sources/StormDetector.swift`](Sources/StormDetector.swift)
 - [`Sources/RecoveryEngine.swift`](Sources/RecoveryEngine.swift)
-- [`Makefile`](Makefile) and [`scripts/install.sh`](scripts/install.sh)
+- [`Makefile`](Makefile), [`Resources/Info.plist`](Resources/Info.plist), [`scripts/install.sh`](scripts/install.sh), [`scripts/build-app.sh`](scripts/build-app.sh), and [`scripts/package-release.sh`](scripts/package-release.sh)
 
 ## Supported Versions
 

@@ -2,29 +2,28 @@
 
 All notable changes to `hdmi-wake-guard` are documented here.
 
-To update an existing installation:
-
-```bash
-cd hdmi-wake-guard
-git pull
-make install
-```
+- **`.app` users:** Download the latest signed & notarized zip from [GitHub Releases](https://github.com/jbelanger/hdmi-wake-guard/releases/latest), quit the app from the menu bar, and replace `HDMI Wake Guard.app` in `/Applications`.
+- **Terminal (`make install`) users:**
+  ```bash
+  cd ~/hdmi-wake-guard && git pull && make install
+  ```
 
 ---
 
-## 2026-12-10
+## v1.1.0 — 2026-12-10
 
 ### Added
+- **Signed & notarized macOS `.app` release (`HDMI-Wake-Guard-1.1.0.zip`):** Universal binary (`arm64` + `x86_64`, macOS 13+) signed with Apple Developer ID and notarized by Apple so non-technical users can install without Terminal or Gatekeeper warnings.
+- **Start at Login** menu-bar toggle for `.app` installs (powered by macOS native `SMAppService.mainApp`), plus duplicate-launch protection.
 - **Sound on Recovery** menu-bar toggle (off by default, remembered across restarts) — plays a short macOS chime (`Glass` on recovery, `Basso` on failure) when enabled so you know when a stuck wake was caught automatically.
-- Added [SECURITY.md](SECURITY.md) documenting the app's permissions, touched paths, and vulnerability reporting process.
-- Updated the menu-bar preview screenshot and README quick controls.
+- Added [SECURITY.md](SECURITY.md), `make app` / `make release` targets, and updated README guides and menu-bar preview.
 
 ### Fixed
 - Fixed a `launchctl bootout` / `bootstrap` timing race in `scripts/install.sh` when reinstalling over an already-running agent.
 
 ---
 
-## 2026-12-09
+## v1.0.0 — 2026-12-09
 
 ### Added
 - Initial release of `hdmi-wake-guard`:

@@ -9,18 +9,22 @@ If you use an Apple Silicon Mac (M1 / M2 / M3 / M4—especially a MacBook in clo
 - **Silent on normal wakes** — does nothing when your monitor wakes up normally (zero flicker, no constant background polling).
 - **Works even on the lock screen** — recovers automatically before you unlock or touch a cable.
 - **No moved windows** — keeps your exact screen resolution so your windows stay put.
-- **Simple & transparent** — ~800 lines of plain Swift, zero third-party libraries, zero network access, and no special macOS Accessibility or Screen Recording permissions required ([security details](SECURITY.md)).
+- **Simple & transparent** — ~860 lines of plain Swift, zero third-party libraries, zero network access, and no special macOS Accessibility or Screen Recording permissions required ([security details](SECURITY.md)).
 
 ---
 
 ## Easy Install (No Coding Needed)
 
-It builds directly on your Mac in a few seconds—no coding, no downloading unsigned binaries, and no macOS Gatekeeper warnings.
+### Option 1 — Download the App (Easiest, No Terminal)
+1. Download **`HDMI-Wake-Guard-1.1.0.zip`** from the **[Latest Release](https://github.com/jbelanger/hdmi-wake-guard/releases/latest)** *(signed with Apple Developer ID and notarized by Apple — no Gatekeeper warnings)*.
+2. Unzip it, drag **HDMI Wake Guard.app** into your **Applications** folder, and double-click to open.
+3. Click the small monitor icon in your top menu bar and check **Start at Login**.
 
-### Step 1 — Open Terminal
-Press **Command (`⌘`) + Space**, type **`Terminal`**, and press **Return**.
+### Option 2 — Build from Source in Terminal (3 Lines)
+Prefer to audit and compile it yourself? It builds directly on your Mac in a few seconds with no downloaded binaries:
 
-### Step 2 — Paste these 3 lines (one at a time, pressing Return after each)
+1. Press **Command (`⌘`) + Space**, type **`Terminal`**, and press **Return**.
+2. Paste these 3 lines (one at a time, pressing Return after each):
 
 ```bash
 git clone https://github.com/jbelanger/hdmi-wake-guard.git
@@ -32,7 +36,6 @@ make install
 
 ![3-step Terminal installation guide](docs/install-steps.png)
 
-### Step 3 — Look for the monitor icon in your top menu bar
 Once you see **`Installed and started com.hdmi-wake-guard.agent`**, you can close Terminal. A small monitor icon will appear in your top-right menu bar, and it will start automatically whenever you restart your Mac.
 
 ![Menu bar icon and dropdown preview](docs/menubar-preview.png)
@@ -41,25 +44,29 @@ Once you see **`Installed and started com.hdmi-wake-guard.agent`**, you can clos
 - **Automatic mode (default):** Just use your Mac normally. Next time your HDMI monitor gets stuck black on wake, wait ~8–10 seconds and it should recover on its own.
 - **Manual shortcut:** Press **`⌃⌥⌘R`** *(Control + Option + Command + R)*—or click **Recover Display Now** in the menu bar—to trigger a quick refresh-rate bounce anytime.
 - **Optional recovery chime:** Click the menu bar icon and check **Sound on Recovery** (off by default) to hear a short chime whenever a recovery completes.
+- **Start at Login:** Check **Start at Login** in the menu bar if you installed the `.app` *(the Terminal `make install` method starts at login automatically)*.
 - **Pause anytime:** Click the menu bar icon and uncheck **Auto-Recover Stuck HDMI Wake**.
 
 ---
 
 ## How to Update or Uninstall
 
-**Update to the latest version** (see [CHANGELOG.md](CHANGELOG.md) for what’s new):
+See [CHANGELOG.md](CHANGELOG.md) for what’s new.
 
-```bash
-cd ~/hdmi-wake-guard && git pull && make install
-```
+**If you downloaded `HDMI Wake Guard.app`:**
+- **Update:** Click the menu bar icon → **Quit HDMI Wake Guard**, download the latest `.zip` from [Releases](https://github.com/jbelanger/hdmi-wake-guard/releases/latest), replace **HDMI Wake Guard.app** in **Applications**, and open it again.
+- **Uninstall:** Uncheck **Start at Login**, click **Quit HDMI Wake Guard**, and move **HDMI Wake Guard.app** to the Trash.
 
-**Completely uninstall:**
-
-```bash
-cd ~/hdmi-wake-guard && make uninstall
-```
-
-*(You can also delete the `hdmi-wake-guard` folder afterward if you no longer want the source files.)*
+**If you installed from source via Terminal:**
+- **Update:**
+  ```bash
+  cd ~/hdmi-wake-guard && git pull && make install
+  ```
+- **Uninstall:**
+  ```bash
+  cd ~/hdmi-wake-guard && make uninstall
+  ```
+  *(You can also delete the `hdmi-wake-guard` folder afterward if you no longer want the source files.)*
 
 ---
 

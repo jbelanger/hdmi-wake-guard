@@ -1,14 +1,20 @@
 import Cocoa
 import Carbon
 import Foundation
+import ServiceManagement
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var statusMenuItem: NSMenuItem?
     private var autoRecoverMenuItem: NSMenuItem?
     private var soundMenuItem: NSMenuItem?
+    private var startAtLoginMenuItem: NSMenuItem?
     private var hotKeyRefRetry: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
+
+    private var isBundledApp: Bool {
+        Bundle.main.bundleURL.pathExtension == "app"
+    }
 
     private let prefs = UserDefaults(suiteName: "com.hdmi-wake-guard.agent") ?? .standard
     private let soundPrefKey = "soundOnRecovery"
@@ -67,6 +73,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if isBundledApp, let bid = Bundle.main.bundleIdentifier {
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            let alreadyRunning = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                .contains { $0.processIdentifier != myPID }
+            if alreadyRunning {
+                NSApp.terminate(nil)
+                return
+            }
+        }
         setupMenuBar()
         registerHotKey()
         registerWakeObservers()
@@ -88,6 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
+        menu.delegate = self
         let statusEntry = NSMenuItem(title: "Watching wakes • Auto-recover ON", action: nil, keyEquivalent: "")
         statusEntry.isEnabled = false
         menu.addItem(statusEntry)
@@ -104,6 +120,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         soundItem.state = soundOnRecovery ? .on : .off
         menu.addItem(soundItem)
         self.soundMenuItem = soundItem
+
+        if isBundledApp, #available(macOS 13.0, *) {
+            let loginItem = NSMenuItem(title: "Start at Login", action: #selector(menuToggleStartAtLogin), keyEquivalent: "")
+            loginItem.target = self
+            loginItem.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
+            menu.addItem(loginItem)
+            self.startAtLoginMenuItem = loginItem
+        }
 
         menu.addItem(.separator())
 
@@ -325,6 +349,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if on {
             playSystemSound("/System/Library/Sounds/Glass.aiff")
         }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if #available(macOS 13.0, *), let item = startAtLoginMenuItem {
+            item.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
+        }
+    }
+
+    @available(macOS 13.0, *)
+    @objc private func menuToggleStartAtLogin() {
+        let service = SMAppService.mainApp
+        do {
+            if service.status == .enabled {
+                try service.unregister()
+                log("Start at Login disabled")
+            } else {
+                try service.register()
+                log("Start at Login enabled (status=\(service.status.rawValue))")
+                if service.status == .requiresApproval {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+            }
+        } catch {
+            log("Start at Login toggle failed: \(error.localizedDescription)")
+            let alert = NSAlert()
+            alert.messageText = "Could not update Start at Login"
+            alert.informativeText = "Make sure HDMI Wake Guard is in your Applications folder, then try again or enable it under System Settings → General → Login Items.\n\n(\(error.localizedDescription))"
+            alert.alertStyle = .informational
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+        startAtLoginMenuItem?.state = (service.status == .enabled) ? .on : .off
     }
 
     @objc private func menuRecoverNow() { triggerManualRecovery(source: "menu") }
