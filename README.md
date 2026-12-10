@@ -40,6 +40,7 @@ Once you see **`Installed and started com.hdmi-wake-guard.agent`**, you can clos
 ### Quick Controls
 - **Automatic mode (default):** Just use your Mac normally. Next time your HDMI monitor gets stuck black on wake, wait ~8–10 seconds and it should recover on its own.
 - **Manual shortcut:** Press **`⌃⌥⌘R`** *(Control + Option + Command + R)*—or click **Recover Display Now** in the menu bar—to trigger a quick refresh-rate bounce anytime.
+- **Optional recovery chime:** Click the menu bar icon and check **Sound on Recovery** (off by default) to hear a short chime whenever a recovery completes.
 - **Pause anytime:** Click the menu bar icon and uncheck **Auto-Recover Stuck HDMI Wake**.
 
 ---

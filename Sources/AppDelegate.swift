@@ -6,14 +6,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var statusMenuItem: NSMenuItem?
     private var autoRecoverMenuItem: NSMenuItem?
+    private var soundMenuItem: NSMenuItem?
     private var hotKeyRefRetry: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
 
+    private let prefs = UserDefaults(suiteName: "com.hdmi-wake-guard.agent") ?? .standard
+    private let soundPrefKey = "soundOnRecovery"
     private let logURL: URL
     private let workQueue = DispatchQueue(label: "com.hdmi-wake-guard.work", qos: .userInitiated)
     private let stateLock = NSLock()
 
     private var autoRecoverEnabled = true
+    private var soundOnRecovery = false
     private var isRecovering = false
     private var suppressWakeUntil: Date = .distantPast
     private var lastRecoveryFinished: Date = .distantPast
@@ -27,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .appendingPathComponent("Library/Logs", isDirectory: true)
         try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
         self.logURL = logsDir.appendingPathComponent("hdmi-wake-guard.log")
+        self.soundOnRecovery = prefs.bool(forKey: soundPrefKey)
         super.init()
     }
 
@@ -67,7 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         registerWakeObservers()
         let ports = StormDetector.readExternalPorts()
         let desc = ports.map { "\($0.productName ?? $0.portName)" }.joined(separator: ", ")
-        log("hdmi-wake-guard started (auto-recover=ON, hotkey=⌃⌥⌘R, external ports: \(desc.isEmpty ? "none" : desc))")
+        log("hdmi-wake-guard started (auto-recover=ON, sound=\(soundOnRecovery ? "ON" : "OFF"), hotkey=⌃⌥⌘R, external ports: \(desc.isEmpty ? "none" : desc))")
     }
 
     private func setupMenuBar() {
@@ -93,6 +98,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toggleItem.state = .on
         menu.addItem(toggleItem)
         self.autoRecoverMenuItem = toggleItem
+
+        let soundItem = NSMenuItem(title: "Sound on Recovery", action: #selector(menuToggleSound), keyEquivalent: "")
+        soundItem.target = self
+        soundItem.state = soundOnRecovery ? .on : .off
+        menu.addItem(soundItem)
+        self.soundMenuItem = soundItem
 
         menu.addItem(.separator())
 
@@ -266,17 +277,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         tf.dateFormat = "HH:mm"
         let stamp = tf.string(from: Date())
 
+        stateLock.lock()
+        let playChime = soundOnRecovery
+        stateLock.unlock()
+
         switch outcome {
         case .recoveredStep1:
             updateMenuStatus("Recovered via mode bounce at \(stamp)")
+            if playChime { playSystemSound("/System/Library/Sounds/Glass.aiff") }
         case .recoveredStep2:
             updateMenuStatus("Recovered via DP cycle at \(stamp)")
+            if playChime { playSystemSound("/System/Library/Sounds/Glass.aiff") }
         case .skipped(let details):
             log("Recovery skipped: \(details)")
             updateMenuStatus("Watching wakes • Auto-recover \(autoRecoverEnabled ? "ON" : "OFF")")
         case .failed(let details):
             log("Recovery failed: \(details)")
             updateMenuStatus("Last recovery failed at \(stamp)")
+            if playChime { playSystemSound("/System/Library/Sounds/Basso.aiff") }
+        }
+    }
+
+    private func playSystemSound(_ path: String) {
+        DispatchQueue.main.async {
+            NSSound(contentsOfFile: path, byReference: true)?.play()
         }
     }
 
@@ -288,6 +312,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         autoRecoverMenuItem?.state = on ? .on : .off
         updateMenuStatus("Watching wakes • Auto-recover \(on ? "ON" : "OFF")")
         log("Auto-recover toggled -> \(on ? "ON" : "OFF")")
+    }
+
+    @objc private func menuToggleSound() {
+        stateLock.lock()
+        soundOnRecovery.toggle()
+        let on = soundOnRecovery
+        stateLock.unlock()
+        prefs.set(on, forKey: soundPrefKey)
+        soundMenuItem?.state = on ? .on : .off
+        log("Sound on recovery toggled -> \(on ? "ON" : "OFF")")
+        if on {
+            playSystemSound("/System/Library/Sounds/Glass.aiff")
+        }
     }
 
     @objc private func menuRecoverNow() { triggerManualRecovery(source: "menu") }
