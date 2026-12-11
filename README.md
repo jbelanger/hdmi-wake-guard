@@ -18,7 +18,7 @@ If you use an Apple Silicon Mac (M1 / M2 / M3 / M4—especially a MacBook in clo
 ### Option 1 — Download the App (Easiest, No Terminal)
 1. Download **`HDMI-Wake-Guard-*.zip`** from the **[Latest Release](https://github.com/jbelanger/hdmi-wake-guard/releases/latest)** *(signed with Apple Developer ID and notarized by Apple — no Gatekeeper warnings)*.
 2. Unzip it, drag **HDMI Wake Guard.app** into your **Applications** folder, and double-click to open.
-3. Click the small monitor icon in your top menu bar and check **Start at Login**.
+3. Click the small monitor icon in your top menu bar and check **Start at Login**. *(If you use Fast User Switching between multiple macOS accounts, keep the app in **Applications** and enable **Start at Login** in each account.)*
 
 *(Switching from an earlier Terminal install? Opening `HDMI Wake Guard.app` will offer to cleanly replace your older background LaunchAgent so you don't get two menu-bar icons.)*
 
@@ -44,7 +44,7 @@ Once you see **`Installed and started com.hdmi-wake-guard.agent`**, you can clos
 
 ### Quick Controls
 - **Automatic mode (default):** Just use your Mac normally. Next time your HDMI monitor gets stuck black on wake, wait ~8–10 seconds and it should recover on its own.
-- **Manual shortcut:** Press **`⌃⌥⌘R`** *(Control + Option + Command + R)*—or click **Recover Display Now** in the menu bar—to trigger a quick refresh-rate bounce anytime.
+- **Manual shortcut:** Press **`⌃⌥⌘R`** *(Control + Option + Command + R)*—or click **Recover Display Now** in the menu bar—to trigger a quick refresh-rate bounce anytime *(macOS disables global shortcuts on the lock screen, where only automatic recovery runs)*.
 - **Optional recovery chime:** Click the menu bar icon and check **Sound on Recovery** (off by default) to hear a short chime whenever a recovery completes.
 - **Start at Login:** Check **Start at Login** in the menu bar if you installed the `.app` *(the Terminal `make install` method starts at login automatically)*.
 - **Pause anytime:** Click the menu bar icon and uncheck **Auto-Recover Stuck HDMI Wake**.
@@ -153,6 +153,9 @@ make build                         # Compile build/hdmi-wake-guard
 - **Apple Silicon only for automatic detection:** Intel Macs do not have Apple DCP (`AppleDCPDPTXRemotePortUFP`), though manual `--bounce` / `⌃⌥⌘R` still works via CoreGraphics.
 - **Targeted detector (zero false positives):** Only auto-triggers on the trained-DP + downstream double-IRQ storm signature. Monitors whose DisplayPort link fails to train (`LaneCount = 0`) or that drop HPD silently without IRQ retries won't auto-trigger (you can still press `⌃⌥⌘R` manually).
 - **Single-refresh-rate monitors:** Monitors that only expose one refresh rate at their current resolution automatically use the Step 1 resolution-bounce fallback (e.g., `2560×1440 → 1920×1080 → 2560×1440`), which may briefly nudge windows on that screen while recovering.
+- **Lock screen & Fast User Switching (multiple macOS accounts):**
+  - **Lock screen (same user):** Automatic recovery works while your account is locked—your active session stays on-console, receives wake notifications, and bounces the display before you unlock. *(macOS disables global keyboard shortcuts on the lock screen, so `⌃⌥⌘R` only works after unlocking.)*
+  - **Fast User Switching:** macOS only delivers display wake events and display-mode control to whichever user account is currently on screen. Put `HDMI Wake Guard.app` in `/Applications/` and enable **Start at Login** in each account you switch between. *(On a fresh reboot before any user logs in, menu-bar apps aren’t running yet.)*
 
 </details>
 
