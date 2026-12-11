@@ -18,6 +18,7 @@ struct DisplayModeDescriptor: Equatable {
     let refreshRate: Double
     let isUsableForDesktopGUI: Bool
     let ioFlags: UInt32
+    let ioDisplayModeID: Int32
 
     init(
         width: Int,
@@ -26,7 +27,8 @@ struct DisplayModeDescriptor: Equatable {
         pixelHeight: Int,
         refreshRate: Double,
         isUsableForDesktopGUI: Bool = true,
-        ioFlags: UInt32 = 0
+        ioFlags: UInt32 = 0,
+        ioDisplayModeID: Int32 = 0
     ) {
         self.width = width
         self.height = height
@@ -35,6 +37,7 @@ struct DisplayModeDescriptor: Equatable {
         self.refreshRate = refreshRate
         self.isUsableForDesktopGUI = isUsableForDesktopGUI
         self.ioFlags = ioFlags
+        self.ioDisplayModeID = ioDisplayModeID
     }
 
     init(cgMode: CGDisplayMode) {
@@ -45,6 +48,7 @@ struct DisplayModeDescriptor: Equatable {
         self.refreshRate = cgMode.refreshRate
         self.isUsableForDesktopGUI = cgMode.isUsableForDesktopGUI()
         self.ioFlags = cgMode.ioFlags
+        self.ioDisplayModeID = cgMode.ioDisplayModeID
     }
 
     var isHiDPI: Bool {
@@ -53,6 +57,30 @@ struct DisplayModeDescriptor: Equatable {
 
     var pixelArea: Int {
         pixelWidth * pixelHeight
+    }
+
+    var isInterlaced: Bool {
+        (ioFlags & UInt32(kDisplayModeInterlacedFlag)) != 0
+    }
+
+    var isTelevision: Bool {
+        (ioFlags & UInt32(kDisplayModeTelevisionFlag)) != 0
+    }
+
+    var isStretched: Bool {
+        (ioFlags & UInt32(kDisplayModeStretchedFlag)) != 0
+    }
+
+    var isValid: Bool {
+        ioFlags == 0 || (ioFlags & UInt32(kDisplayModeValidFlag)) != 0
+    }
+
+    var isSafe: Bool {
+        ioFlags == 0 || (ioFlags & UInt32(kDisplayModeSafeFlag)) != 0
+    }
+
+    var isCleanPCTiming: Bool {
+        isValid && isSafe && !isInterlaced && !isTelevision && !isStretched
     }
 
     func matches(_ other: DisplayModeDescriptor) -> Bool {
@@ -74,6 +102,11 @@ struct DisplayModeDescriptor: Equatable {
             return "\(width)x\(height) (px \(pixelWidth)x\(pixelHeight))\(hz)"
         }
         return "\(width)x\(height)\(hz)"
+    }
+
+    var debugSummary: String {
+        let flagsHex = String(format: "0x%x", ioFlags)
+        return "\(formatted) id=\(ioDisplayModeID) flags=\(flagsHex) usable=\(isUsableForDesktopGUI)"
     }
 }
 
@@ -182,16 +215,19 @@ enum RecoveryEngine {
         return matchedIDs.isEmpty ? displays.map(\.id) : matchedIDs
     }
 
-    /// Finds the best matching mode index in a freshly queried mode list for restoring `target`.
-    /// Prefers exact `ioFlags`, then identical `isUsableForDesktopGUI`, then closest refresh rate.
-    static func findMatchingModeIndex(
+    /// Ranks all matching mode indices in a freshly queried mode list for restoring `target`.
+    /// Prefers exact `ioDisplayModeID`, then exact `ioFlags`, matching `isUsableForDesktopGUI`,
+    /// clean PC timing flags, and closest refresh rate.
+    static func findMatchingModeIndices(
         target: DisplayModeDescriptor,
         in candidates: [DisplayModeDescriptor]
-    ) -> Int? {
+    ) -> [Int] {
         let matches = candidates.enumerated().filter { $0.element.matches(target) }
-        guard !matches.isEmpty else { return nil }
+        return matches.sorted { a, b in
+            let aID = (target.ioDisplayModeID != 0 && a.element.ioDisplayModeID == target.ioDisplayModeID) ? 0 : 1
+            let bID = (target.ioDisplayModeID != 0 && b.element.ioDisplayModeID == target.ioDisplayModeID) ? 0 : 1
+            if aID != bID { return aID < bID }
 
-        let ranked = matches.min { a, b in
             let aFlags = (target.ioFlags != 0 && a.element.ioFlags == target.ioFlags) ? 0 : 1
             let bFlags = (target.ioFlags != 0 && b.element.ioFlags == target.ioFlags) ? 0 : 1
             if aFlags != bFlags { return aFlags < bFlags }
@@ -200,13 +236,49 @@ enum RecoveryEngine {
             let bUsable = (b.element.isUsableForDesktopGUI == target.isUsableForDesktopGUI) ? 0 : 1
             if aUsable != bUsable { return aUsable < bUsable }
 
+            let aClean = a.element.isCleanPCTiming ? 0 : 1
+            let bClean = b.element.isCleanPCTiming ? 0 : 1
+            if aClean != bClean { return aClean < bClean }
+
             let aDelta = abs(a.element.refreshRate - target.refreshRate)
             let bDelta = abs(b.element.refreshRate - target.refreshRate)
             if abs(aDelta - bDelta) > 0.001 { return aDelta < bDelta }
 
             return a.offset < b.offset
+        }.map(\.offset)
+    }
+
+    /// Finds the single best matching mode index in a freshly queried mode list for restoring `target`.
+    static func findMatchingModeIndex(
+        target: DisplayModeDescriptor,
+        in candidates: [DisplayModeDescriptor]
+    ) -> Int? {
+        findMatchingModeIndices(target: target, in: candidates).first
+    }
+
+    /// Fallback matching by logical width/height if exact pixel/refresh match isn't present after a bounce.
+    static func findRelaxedMatchingModeIndices(
+        target: DisplayModeDescriptor,
+        in candidates: [DisplayModeDescriptor]
+    ) -> [Int] {
+        let matches = candidates.enumerated().filter { _, m in
+            m.width == target.width && m.height == target.height && m.isUsableForDesktopGUI
         }
-        return ranked?.offset
+        return matches.sorted { a, b in
+            let aHiDPI = (a.element.isHiDPI == target.isHiDPI) ? 0 : 1
+            let bHiDPI = (b.element.isHiDPI == target.isHiDPI) ? 0 : 1
+            if aHiDPI != bHiDPI { return aHiDPI < bHiDPI }
+
+            let aClean = a.element.isCleanPCTiming ? 0 : 1
+            let bClean = b.element.isCleanPCTiming ? 0 : 1
+            if aClean != bClean { return aClean < bClean }
+
+            let aDelta = abs(a.element.refreshRate - target.refreshRate)
+            let bDelta = abs(b.element.refreshRate - target.refreshRate)
+            if abs(aDelta - bDelta) > 0.001 { return aDelta < bDelta }
+
+            return a.offset < b.offset
+        }.map(\.offset)
     }
 
     /// Chooses the best temporary bounce mode for a display:
@@ -215,14 +287,27 @@ enum RecoveryEngine {
     ///    (>=29Hz, e.g. 30Hz on 4K60) to drop pixel clock below 340 MHz without grabbing 24Hz/50Hz TV modes.
     /// 2. Resolution bounce fallback when no alternate refresh rate exists, preferring standard
     ///    non-HiDPI CEA/VESA lower hardware timings (e.g., 1920x1080 or 1280x720) at standard ~60Hz
-    ///    (avoiding PAL 50Hz / cinema 24Hz timings) to force a clean wire timing renegotiation.
+    ///    (avoiding interlaced/TV/stretched/unsafe modes and PAL 50Hz / cinema 24Hz timings).
     static func chooseBounceMode(
         original: DisplayModeDescriptor,
         candidates: [DisplayModeDescriptor]
     ) -> ModeBounceChoice? {
+        func preferCleanModes(
+            _ list: [(offset: Int, element: DisplayModeDescriptor)]
+        ) -> [(offset: Int, element: DisplayModeDescriptor)] {
+            let cleanPC = list.filter { $0.element.isCleanPCTiming }
+            if !cleanPC.isEmpty { return cleanPC }
+            let safeProg = list.filter { $0.element.isValid && $0.element.isSafe && !$0.element.isInterlaced }
+            if !safeProg.isEmpty { return safeProg }
+            let prog = list.filter { !$0.element.isInterlaced }
+            if !prog.isEmpty { return prog }
+            return list
+        }
+
         func pickTier1Rate(
-            from list: [(offset: Int, element: DisplayModeDescriptor)]
+            from rawList: [(offset: Int, element: DisplayModeDescriptor)]
         ) -> (offset: Int, element: DisplayModeDescriptor)? {
+            let list = preferCleanModes(rawList)
             let positive = list.filter { $0.element.refreshRate > 0 }
             guard !positive.isEmpty else { return list.first }
 
@@ -254,8 +339,9 @@ enum RecoveryEngine {
         }
 
         func pickTier2Rate(
-            from list: [(offset: Int, element: DisplayModeDescriptor)]
+            from rawList: [(offset: Int, element: DisplayModeDescriptor)]
         ) -> (offset: Int, element: DisplayModeDescriptor)? {
+            let list = preferCleanModes(rawList)
             let positive = list.filter { $0.element.refreshRate > 0 }
             guard !positive.isEmpty else { return list.first }
 
@@ -308,12 +394,14 @@ enum RecoveryEngine {
         }
         guard !usableDifferent.isEmpty else { return nil }
 
-        // Tier 2a: Standard non-HiDPI hardware timings strictly smaller in pixel area
+        // Tier 2a: Standard non-HiDPI progressive hardware timings strictly smaller in pixel area
         for (longEdge, shortEdge) in standardHardwareTimings {
             let targetW = origIsPortrait ? shortEdge : longEdge
             let targetH = origIsPortrait ? longEdge : shortEdge
             let matches = usableDifferent.filter { _, m in
                 !m.isHiDPI
+                    && !m.isInterlaced
+                    && m.isValid
                     && m.pixelWidth == targetW
                     && m.pixelHeight == targetH
                     && m.pixelArea < original.pixelArea
@@ -508,14 +596,82 @@ enum RecoveryEngine {
             return true
         }
 
-        func lookupFreshOriginalMode(for plan: BouncePlan) -> CGDisplayMode {
-            if let freshModes = CGDisplayCopyAllDisplayModes(plan.id, opts) as? [CGDisplayMode] {
-                let descs = freshModes.map { DisplayModeDescriptor(cgMode: $0) }
-                if let idx = findMatchingModeIndex(target: plan.originalDesc, in: descs) {
-                    return freshModes[idx]
+        struct RestoreCandidate {
+            let mode: CGDisplayMode
+            let desc: DisplayModeDescriptor
+            let source: String
+        }
+
+        func lookupRestoreCandidates(for plan: BouncePlan) -> [RestoreCandidate] {
+            var result: [RestoreCandidate] = []
+            var seenKeys = Set<String>()
+
+            func appendMode(_ mode: CGDisplayMode, source: String) {
+                let desc = DisplayModeDescriptor(cgMode: mode)
+                let key = "\(desc.ioDisplayModeID)|\(desc.ioFlags)|\(desc.width)x\(desc.height)|\(desc.pixelWidth)x\(desc.pixelHeight)|\(Int((desc.refreshRate * 10).rounded()))"
+                if seenKeys.insert(key).inserted {
+                    result.append(RestoreCandidate(mode: mode, desc: desc, source: source))
                 }
             }
-            return plan.original
+
+            let plainModes = (CGDisplayCopyAllDisplayModes(plan.id, nil) as? [CGDisplayMode]) ?? []
+            let plainDescs = plainModes.map { DisplayModeDescriptor(cgMode: $0) }
+            for idx in findMatchingModeIndices(target: plan.originalDesc, in: plainDescs) {
+                appendMode(plainModes[idx], source: "plain")
+            }
+
+            let dupModes = (CGDisplayCopyAllDisplayModes(plan.id, opts) as? [CGDisplayMode]) ?? []
+            let dupDescs = dupModes.map { DisplayModeDescriptor(cgMode: $0) }
+            for idx in findMatchingModeIndices(target: plan.originalDesc, in: dupDescs) {
+                appendMode(dupModes[idx], source: "dup")
+            }
+
+            appendMode(plan.original, source: "cached-orig")
+
+            if result.count <= 1 {
+                for idx in findRelaxedMatchingModeIndices(target: plan.originalDesc, in: plainDescs) {
+                    appendMode(plainModes[idx], source: "relaxed-plain")
+                }
+                for idx in findRelaxedMatchingModeIndices(target: plan.originalDesc, in: dupDescs) {
+                    appendMode(dupModes[idx], source: "relaxed-dup")
+                }
+            }
+            return result
+        }
+
+        func logRestoreDiagnostics(for plan: BouncePlan) {
+            let curStr = CGDisplayCopyDisplayMode(plan.id).map { DisplayModeDescriptor(cgMode: $0).debugSummary } ?? "nil"
+            let isOnline = CGDisplayIsOnline(plan.id) != 0
+            let isActive = CGDisplayIsActive(plan.id) != 0
+            let isAsleep = CGDisplayIsAsleep(plan.id) != 0
+            let mirror = CGDisplayMirrorsDisplay(plan.id)
+            var curCount: UInt32 = 0
+            CGGetOnlineDisplayList(0, nil, &curCount)
+            var curIDs = [CGDirectDisplayID](repeating: 0, count: Int(curCount))
+            if curCount > 0 {
+                CGGetOnlineDisplayList(curCount, &curIDs, &curCount)
+            }
+            let extNow = curIDs.filter { CGDisplayIsBuiltin($0) == 0 }
+            log("ModeBounce: diag \(plan.label): orig=[\(plan.originalDesc.debugSummary)] cur=[\(curStr)] online=\(isOnline) active=\(isActive) asleep=\(isAsleep) mirror=\(mirror) extIDs=\(extNow)")
+
+            let plainModes = (CGDisplayCopyAllDisplayModes(plan.id, nil) as? [CGDisplayMode]) ?? []
+            let dupModes = (CGDisplayCopyAllDisplayModes(plan.id, opts) as? [CGDisplayMode]) ?? []
+            let matchingSize = dupModes
+                .map { DisplayModeDescriptor(cgMode: $0) }
+                .filter { $0.width == plan.originalDesc.width && $0.height == plan.originalDesc.height }
+            if !matchingSize.isEmpty {
+                let summary = matchingSize.prefix(8).map { $0.debugSummary }.joined(separator: "; ")
+                log("ModeBounce: diag \(plan.label): plain=\(plainModes.count) dup=\(dupModes.count) matching(\(plan.originalDesc.width)x\(plan.originalDesc.height))=[\(summary)]")
+            } else {
+                let largest = dupModes
+                    .map { DisplayModeDescriptor(cgMode: $0) }
+                    .filter { $0.isUsableForDesktopGUI }
+                    .sorted { $0.pixelArea > $1.pixelArea }
+                    .prefix(6)
+                    .map { $0.debugSummary }
+                    .joined(separator: "; ")
+                log("ModeBounce: diag \(plan.label): plain=\(plainModes.count) dup=\(dupModes.count) matching(\(plan.originalDesc.width)x\(plan.originalDesc.height))=NONE; largest=[\(largest)]")
+            }
         }
 
         func isAtOriginalMode(_ plan: BouncePlan) -> Bool {
@@ -524,7 +680,11 @@ enum RecoveryEngine {
         }
 
         for p in plans {
-            log("ModeBounce: \(p.label) \(p.originalDesc.formatted) -> \(p.targetDesc.formatted) [\(p.strategy.rawValue)] (hold \(holdSeconds)s)")
+            if p.strategy == .resolution {
+                log("ModeBounce: \(p.label) \(p.originalDesc.formatted) (id=\(p.originalDesc.ioDisplayModeID) flags=\(String(format: "0x%x", p.originalDesc.ioFlags))) -> \(p.targetDesc.formatted) (id=\(p.targetDesc.ioDisplayModeID) flags=\(String(format: "0x%x", p.targetDesc.ioFlags))) [resolution] (hold \(holdSeconds)s)")
+            } else {
+                log("ModeBounce: \(p.label) \(p.originalDesc.formatted) -> \(p.targetDesc.formatted) [\(p.strategy.rawValue)] (hold \(holdSeconds)s)")
+            }
         }
 
         var appliedPlans: [BouncePlan] = []
@@ -550,16 +710,19 @@ enum RecoveryEngine {
             log("ModeBounce: restoring \(p.label) -> \(p.originalDesc.formatted)")
         }
 
-        // Query fresh CGDisplayMode objects at restore time (resolution switches can invalidate pre-bounce mode handles)
+        // Query fresh CGDisplayMode objects at restore time (plain list first, then duplicate list)
         var configuredInBatch = Set<CGDirectDisplayID>()
         let batchRestored = applyBatch({ cfg in
             for p in appliedPlans {
-                let freshMode = lookupFreshOriginalMode(for: p)
+                let candidate = lookupRestoreCandidates(for: p).first
+                let freshMode = candidate?.mode ?? p.original
                 let err = CGConfigureDisplayWithDisplayMode(cfg, p.id, freshMode, nil)
                 if err == .success {
                     configuredInBatch.insert(p.id)
                 } else {
-                    log("ModeBounce: restore mode on \(p.label) failed: \(err.rawValue)")
+                    let src = candidate?.source ?? "cached-orig"
+                    let mid = candidate?.desc.ioDisplayModeID ?? p.originalDesc.ioDisplayModeID
+                    log("ModeBounce: restore mode on \(p.label) failed: \(err.rawValue) (src=\(src) id=\(mid))")
                 }
             }
             return !configuredInBatch.isEmpty
@@ -577,39 +740,77 @@ enum RecoveryEngine {
             return ModeBounceResult(bounced: true, usedResolutionFallback: usedResFallback, allRestored: true)
         }
 
-        let retryDelays = [0.8, 1.5, 2.5]
-        var allRestored = true
+        let retryDelays = [0.5, 1.2]
+        var stillUnrestored: [BouncePlan] = []
         for p in pendingRestore {
+            logRestoreDiagnostics(for: p)
             var restored = false
-            for (attemptIdx, delay) in retryDelays.enumerated() {
+
+            for (roundIdx, delay) in retryDelays.enumerated() {
                 Thread.sleep(forTimeInterval: delay)
                 if isAtOriginalMode(p) {
                     log("ModeBounce: \(p.label) settled back to \(p.originalDesc.formatted)")
                     restored = true
                     break
                 }
-                let attempt = attemptIdx + 1
-                let freshMode = lookupFreshOriginalMode(for: p)
-                let ok = applyBatch({ cfg in
-                    let err = CGConfigureDisplayWithDisplayMode(cfg, p.id, freshMode, nil)
-                    if err != .success {
-                        log("ModeBounce: individual restore retry \(attempt) on \(p.label) failed: \(err.rawValue)")
-                        return false
+                let round = roundIdx + 1
+                let candidates = lookupRestoreCandidates(for: p)
+                for c in candidates {
+                    // Method 1: Individual display configuration transaction
+                    var txErr: CGError = .success
+                    let txOK = applyBatch({ cfg in
+                        txErr = CGConfigureDisplayWithDisplayMode(cfg, p.id, c.mode, nil)
+                        return txErr == .success
+                    }, label: "restore-\(p.id)-r\(round)-id\(c.desc.ioDisplayModeID)")
+                    if txOK {
+                        Thread.sleep(forTimeInterval: 0.3)
+                        if isAtOriginalMode(p) {
+                            log("ModeBounce: restored \(p.label) -> \(p.originalDesc.formatted) via tx (round \(round) src=\(c.source) id=\(c.desc.ioDisplayModeID))")
+                            restored = true
+                            break
+                        }
+                    } else if txErr != .success {
+                        log("ModeBounce: retry \(round) tx on \(p.label) (src=\(c.source) id=\(c.desc.ioDisplayModeID)) failed: \(txErr.rawValue)")
                     }
-                    return true
-                }, label: "restore-\(p.id)-retry\(attempt)")
-                if ok {
-                    Thread.sleep(forTimeInterval: 0.3)
-                    if isAtOriginalMode(p) {
-                        log("ModeBounce: restored \(p.label) -> \(p.originalDesc.formatted) on retry \(attempt)")
-                        restored = true
-                        break
+
+                    // Method 2: Direct CGDisplaySetDisplayMode (bypasses transaction staging)
+                    let directErr = CGDisplaySetDisplayMode(p.id, c.mode, nil)
+                    if directErr == .success {
+                        Thread.sleep(forTimeInterval: 0.3)
+                        if isAtOriginalMode(p) {
+                            log("ModeBounce: restored \(p.label) -> \(p.originalDesc.formatted) via CGDisplaySetDisplayMode (round \(round) src=\(c.source) id=\(c.desc.ioDisplayModeID))")
+                            restored = true
+                            break
+                        }
+                    } else {
+                        log("ModeBounce: retry \(round) direct setMode on \(p.label) (src=\(c.source) id=\(c.desc.ioDisplayModeID)) failed: \(directErr.rawValue)")
                     }
                 }
+                if restored { break }
             }
+
             if !restored {
-                log("ModeBounce: WARNING: \(p.label) did not restore to \(p.originalDesc.formatted) after retries")
-                allRestored = false
+                stillUnrestored.append(p)
+            }
+        }
+
+        // Method 3 (last resort): Revert our .forSession change back to the user's saved permanent config
+        var allRestored = stillUnrestored.isEmpty
+        if !stillUnrestored.isEmpty {
+            let names = stillUnrestored.map(\.label).joined(separator: ", ")
+            log("ModeBounce: direct restore failed for \(names); trying CGRestorePermanentDisplayConfiguration()")
+            CGRestorePermanentDisplayConfiguration()
+            Thread.sleep(forTimeInterval: 0.6)
+
+            allRestored = true
+            for p in stillUnrestored {
+                if isAtOriginalMode(p) {
+                    log("ModeBounce: restored \(p.label) -> \(p.originalDesc.formatted) via CGRestorePermanentDisplayConfiguration()")
+                } else {
+                    let curStr = CGDisplayCopyDisplayMode(p.id).map { DisplayModeDescriptor(cgMode: $0).debugSummary } ?? "nil"
+                    log("ModeBounce: WARNING: \(p.label) still at [\(curStr)] after CGRestorePermanentDisplayConfiguration() (expected \(p.originalDesc.formatted))")
+                    allRestored = false
+                }
             }
         }
         return ModeBounceResult(bounced: true, usedResolutionFallback: usedResFallback, allRestored: allRestored)

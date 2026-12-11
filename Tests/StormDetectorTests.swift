@@ -282,6 +282,54 @@ enum StormDetectorTests {
             "59.94Hz must match 60.0Hz within 0.5Hz tolerance"
         )
 
-        print("ALL 18 unit tests (StormDetector + RecoveryEngine) PASSED.")
+        // 19. ModeBounce clean timing preference: avoids TV/interlaced modes when clean PC 1080p exists, skips 1080i-only for 720p
+        let tvFlag = UInt32(0x00100000)         // kDisplayModeTelevisionFlag
+        let interlacedFlag = UInt32(0x00000040) // kDisplayModeInterlacedFlag
+        let validSafe = UInt32(0x00000003)      // kDisplayModeValidFlag | kDisplayModeSafeFlag
+        let modesMixed1080 = [
+            origSingleHz1440,
+            DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60.0, isUsableForDesktopGUI: true, ioFlags: validSafe | interlacedFlag, ioDisplayModeID: 10),
+            DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60.0, isUsableForDesktopGUI: true, ioFlags: validSafe | tvFlag, ioDisplayModeID: 11),
+            DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60.0, isUsableForDesktopGUI: true, ioFlags: validSafe, ioDisplayModeID: 12),
+        ]
+        assertEq(
+            RecoveryEngine.chooseBounceMode(original: origSingleHz1440, candidates: modesMixed1080),
+            ModeBounceChoice(index: 3, strategy: .resolution),
+            "resolution fallback must prefer clean PC 1080p over TV/interlaced 1080p"
+        )
+        let modesInterlacedOnly1080 = [
+            origSingleHz1440,
+            DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60.0, isUsableForDesktopGUI: true, ioFlags: validSafe | interlacedFlag, ioDisplayModeID: 10),
+            DisplayModeDescriptor(width: 1280, height: 720, pixelWidth: 1280, pixelHeight: 720, refreshRate: 60.0, isUsableForDesktopGUI: true, ioFlags: validSafe, ioDisplayModeID: 13),
+        ]
+        assertEq(
+            RecoveryEngine.chooseBounceMode(original: origSingleHz1440, candidates: modesInterlacedOnly1080),
+            ModeBounceChoice(index: 2, strategy: .resolution),
+            "resolution fallback must skip interlaced-only 1080i and pick progressive 720p"
+        )
+
+        // 20. Ranked restore lookup: prefers exact ioDisplayModeID over ioFlags, and returns all matching indices
+        let targetWithID = DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 60.0, isUsableForDesktopGUI: true, ioFlags: 0x02000007, ioDisplayModeID: 72)
+        let dupFresh = [
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 60.0, isUsableForDesktopGUI: true, ioFlags: 0x02000007, ioDisplayModeID: 70),
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 60.0, isUsableForDesktopGUI: true, ioFlags: 0x02000007, ioDisplayModeID: 72),
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 60.0, isUsableForDesktopGUI: true, ioFlags: 0x00000003, ioDisplayModeID: 71),
+        ]
+        assertEq(
+            RecoveryEngine.findMatchingModeIndices(target: targetWithID, in: dupFresh),
+            [1, 0, 2],
+            "ranked restore lookup must order exact ioDisplayModeID first, then exact ioFlags, then remaining matches"
+        )
+        let relaxedCandidates = [
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60.0, isUsableForDesktopGUI: true, ioFlags: validSafe, ioDisplayModeID: 80),
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 59.0, isUsableForDesktopGUI: true, ioFlags: validSafe, ioDisplayModeID: 81),
+        ]
+        assertEq(
+            RecoveryEngine.findRelaxedMatchingModeIndices(target: targetWithID, in: relaxedCandidates),
+            [1, 0],
+            "relaxed lookup must prefer matching HiDPI state (non-HiDPI) first"
+        )
+
+        print("ALL 20 unit tests (StormDetector + RecoveryEngine) PASSED.")
     }
 }
