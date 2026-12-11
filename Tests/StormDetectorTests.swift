@@ -141,20 +141,21 @@ enum StormDetectorTests {
             "must prefer lowest refresh rate at identical resolution"
         )
 
-        // 9. ModeBounce Tier 2a (FamousSAS case): single-Hz 1440p monitor skips GPU-scaled 2048x1152 and picks 1920x1080 1x @ lowest Hz
+        // 9. ModeBounce Tier 2a (27GL850 case): single-Hz 1440p skips GPU-scaled 2048x1152 AND PAL 50Hz, picking 1920x1080 1x @ 60Hz
         let origSingleHz1440 = DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 60.0)
         let modesSingleHz1440 = [
             DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 60.0),
             DisplayModeDescriptor(width: 2048, height: 1152, pixelWidth: 2048, pixelHeight: 1152, refreshRate: 60.0),
             DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60.0), // HiDPI
+            DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 50.0), // PAL 50Hz
             DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 120.0),
             DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60.0),
             DisplayModeDescriptor(width: 1280, height: 720, pixelWidth: 1280, pixelHeight: 720, refreshRate: 60.0),
         ]
         assertEq(
             RecoveryEngine.chooseBounceMode(original: origSingleHz1440, candidates: modesSingleHz1440),
-            ModeBounceChoice(index: 4, strategy: .resolution),
-            "single-Hz 1440p must fall back to non-HiDPI 1920x1080 at lowest refresh rate"
+            ModeBounceChoice(index: 5, strategy: .resolution),
+            "single-Hz 1440p must fall back to non-HiDPI 1920x1080 @ 60Hz (avoiding PAL 50Hz)"
         )
 
         // 10. ModeBounce Tier 2a: 4K HiDPI scaled to "Looks like 2560x1440" (px 5120x2880) drops to 1920x1080 1x
@@ -231,6 +232,56 @@ enum StormDetectorTests {
             "manual recovery (empty stormingPorts) must target all online external displays"
         )
 
-        print("ALL 15 unit tests (StormDetector + RecoveryEngine) PASSED.")
+        // 16. ModeBounce Tier 1: high-refresh (>61Hz) prefers standard 60Hz over PAL 50Hz
+        let modesWith50And60 = [
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 120.0),
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 50.0),
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 60.0),
+        ]
+        assertEq(
+            RecoveryEngine.chooseBounceMode(original: orig120, candidates: modesWith50And60),
+            ModeBounceChoice(index: 2, strategy: .refreshRate),
+            "120Hz bounce must prefer standard 60Hz over 50Hz"
+        )
+
+        // 17. ModeBounce Tier 1: 4K60 prefers 30Hz (below 340 MHz) over 50Hz and avoids 24Hz cinema
+        let orig4K60 = DisplayModeDescriptor(width: 3840, height: 2160, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60.0)
+        let modes4K60 = [
+            orig4K60,
+            DisplayModeDescriptor(width: 3840, height: 2160, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 24.0),
+            DisplayModeDescriptor(width: 3840, height: 2160, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 50.0),
+            DisplayModeDescriptor(width: 3840, height: 2160, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 30.0),
+        ]
+        assertEq(
+            RecoveryEngine.chooseBounceMode(original: orig4K60, candidates: modes4K60),
+            ModeBounceChoice(index: 3, strategy: .refreshRate),
+            "4K60 bounce must pick 30Hz over 24Hz and 50Hz"
+        )
+
+        // 18. Fresh mode lookup on restore: prefers exact ioFlags, then closest refresh rate, rejecting mismatched Hz
+        let targetOrig = DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 60.0, isUsableForDesktopGUI: true, ioFlags: 0x02000007)
+        let freshList = [
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 50.0, isUsableForDesktopGUI: true, ioFlags: 0x02000007),
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 59.94, isUsableForDesktopGUI: true, ioFlags: 0x00000007),
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 60.0, isUsableForDesktopGUI: true, ioFlags: 0x00000007),
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 60.0, isUsableForDesktopGUI: true, ioFlags: 0x02000007),
+        ]
+        assertEq(
+            RecoveryEngine.findMatchingModeIndex(target: targetOrig, in: freshList),
+            3,
+            "fresh mode lookup must prefer exact ioFlags and 60.0Hz"
+        )
+        assertEq(
+            targetOrig.matches(freshList[0]),
+            false,
+            "50Hz must not match 60Hz descriptor"
+        )
+        assertEq(
+            targetOrig.matches(freshList[1]),
+            true,
+            "59.94Hz must match 60.0Hz within 0.5Hz tolerance"
+        )
+
+        print("ALL 18 unit tests (StormDetector + RecoveryEngine) PASSED.")
     }
 }

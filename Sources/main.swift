@@ -33,8 +33,8 @@ if args.contains("--check") {
 }
 
 if args.contains("--bounce") {
-    let ok = RecoveryEngine.bounceExternalDisplayModes(holdSeconds: 2.5) { print($0) }
-    exit(ok ? 0 : 1)
+    let result = RecoveryEngine.bounceExternalDisplayModes(holdSeconds: 2.5) { print($0) }
+    exit((result.bounced && result.allRestored) ? 0 : 1)
 }
 
 let app = NSApplication.shared

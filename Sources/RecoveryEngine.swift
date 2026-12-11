@@ -17,6 +17,7 @@ struct DisplayModeDescriptor: Equatable {
     let pixelHeight: Int
     let refreshRate: Double
     let isUsableForDesktopGUI: Bool
+    let ioFlags: UInt32
 
     init(
         width: Int,
@@ -24,7 +25,8 @@ struct DisplayModeDescriptor: Equatable {
         pixelWidth: Int,
         pixelHeight: Int,
         refreshRate: Double,
-        isUsableForDesktopGUI: Bool = true
+        isUsableForDesktopGUI: Bool = true,
+        ioFlags: UInt32 = 0
     ) {
         self.width = width
         self.height = height
@@ -32,6 +34,7 @@ struct DisplayModeDescriptor: Equatable {
         self.pixelHeight = pixelHeight
         self.refreshRate = refreshRate
         self.isUsableForDesktopGUI = isUsableForDesktopGUI
+        self.ioFlags = ioFlags
     }
 
     init(cgMode: CGDisplayMode) {
@@ -41,6 +44,7 @@ struct DisplayModeDescriptor: Equatable {
         self.pixelHeight = cgMode.pixelHeight
         self.refreshRate = cgMode.refreshRate
         self.isUsableForDesktopGUI = cgMode.isUsableForDesktopGUI()
+        self.ioFlags = cgMode.ioFlags
     }
 
     var isHiDPI: Bool {
@@ -51,6 +55,19 @@ struct DisplayModeDescriptor: Equatable {
         pixelWidth * pixelHeight
     }
 
+    func matches(_ other: DisplayModeDescriptor) -> Bool {
+        guard width == other.width,
+              height == other.height,
+              pixelWidth == other.pixelWidth,
+              pixelHeight == other.pixelHeight else {
+            return false
+        }
+        if refreshRate <= 0 && other.refreshRate <= 0 {
+            return true
+        }
+        return abs(refreshRate - other.refreshRate) < 0.5
+    }
+
     var formatted: String {
         let hz = refreshRate > 0 ? String(format: " %.1fHz", refreshRate) : ""
         if pixelWidth != width || pixelHeight != height {
@@ -58,6 +75,12 @@ struct DisplayModeDescriptor: Equatable {
         }
         return "\(width)x\(height)\(hz)"
     }
+}
+
+struct ModeBounceResult: Equatable {
+    let bounced: Bool
+    let usedResolutionFallback: Bool
+    let allRestored: Bool
 }
 
 enum BounceStrategy: String, Equatable {
@@ -159,24 +182,100 @@ enum RecoveryEngine {
         return matchedIDs.isEmpty ? displays.map(\.id) : matchedIDs
     }
 
+    /// Finds the best matching mode index in a freshly queried mode list for restoring `target`.
+    /// Prefers exact `ioFlags`, then identical `isUsableForDesktopGUI`, then closest refresh rate.
+    static func findMatchingModeIndex(
+        target: DisplayModeDescriptor,
+        in candidates: [DisplayModeDescriptor]
+    ) -> Int? {
+        let matches = candidates.enumerated().filter { $0.element.matches(target) }
+        guard !matches.isEmpty else { return nil }
+
+        let ranked = matches.min { a, b in
+            let aFlags = (target.ioFlags != 0 && a.element.ioFlags == target.ioFlags) ? 0 : 1
+            let bFlags = (target.ioFlags != 0 && b.element.ioFlags == target.ioFlags) ? 0 : 1
+            if aFlags != bFlags { return aFlags < bFlags }
+
+            let aUsable = (a.element.isUsableForDesktopGUI == target.isUsableForDesktopGUI) ? 0 : 1
+            let bUsable = (b.element.isUsableForDesktopGUI == target.isUsableForDesktopGUI) ? 0 : 1
+            if aUsable != bUsable { return aUsable < bUsable }
+
+            let aDelta = abs(a.element.refreshRate - target.refreshRate)
+            let bDelta = abs(b.element.refreshRate - target.refreshRate)
+            if abs(aDelta - bDelta) > 0.001 { return aDelta < bDelta }
+
+            return a.offset < b.offset
+        }
+        return ranked?.offset
+    }
+
     /// Chooses the best temporary bounce mode for a display:
     /// 1. Refresh-rate bounce at identical logical + pixel resolution (zero window rearrangement),
-    ///    preferring the lowest positive refresh rate to drop pixel clock below 340 MHz.
+    ///    preferring standard ~60Hz when dropping from high refresh (>61Hz) or a lower PC rate
+    ///    (>=29Hz, e.g. 30Hz on 4K60) to drop pixel clock below 340 MHz without grabbing 24Hz/50Hz TV modes.
     /// 2. Resolution bounce fallback when no alternate refresh rate exists, preferring standard
-    ///    non-HiDPI CEA/VESA lower hardware timings (e.g., 1920x1080 or 1280x720) to force a real
-    ///    wire timing renegotiation.
+    ///    non-HiDPI CEA/VESA lower hardware timings (e.g., 1920x1080 or 1280x720) at standard ~60Hz
+    ///    (avoiding PAL 50Hz / cinema 24Hz timings) to force a clean wire timing renegotiation.
     static func chooseBounceMode(
         original: DisplayModeDescriptor,
         candidates: [DisplayModeDescriptor]
     ) -> ModeBounceChoice? {
-        func pickLowestRate(
+        func pickTier1Rate(
             from list: [(offset: Int, element: DisplayModeDescriptor)]
         ) -> (offset: Int, element: DisplayModeDescriptor)? {
             let positive = list.filter { $0.element.refreshRate > 0 }
-            if let best = positive.min(by: { $0.element.refreshRate < $1.element.refreshRate }) {
+            guard !positive.isEmpty else { return list.first }
+
+            if original.refreshRate > 61.0 {
+                let near60 = positive.filter { $0.element.refreshRate >= 58.5 && $0.element.refreshRate <= 61.5 }
+                if let best = near60.min(by: { abs($0.element.refreshRate - 60.0) < abs($1.element.refreshRate - 60.0) }) {
+                    return best
+                }
+                let atLeast48 = positive.filter { $0.element.refreshRate >= 48.0 }
+                if let best = atLeast48.min(by: { $0.element.refreshRate < $1.element.refreshRate }) {
+                    return best
+                }
+                return positive.min(by: { $0.element.refreshRate < $1.element.refreshRate })
+            }
+
+            let lower = positive.filter { $0.element.refreshRate < original.refreshRate }
+            if !lower.isEmpty {
+                let pcLower = lower.filter { $0.element.refreshRate >= 29.0 }
+                let pool = pcLower.isEmpty ? lower : pcLower
+                if let best = pool.min(by: { $0.element.refreshRate < $1.element.refreshRate }) {
+                    return best
+                }
+            }
+            let near60 = positive.filter { $0.element.refreshRate >= 58.5 && $0.element.refreshRate <= 61.5 }
+            if let best = near60.min(by: { abs($0.element.refreshRate - 60.0) < abs($1.element.refreshRate - 60.0) }) {
                 return best
             }
-            return list.first
+            return positive.min(by: { $0.element.refreshRate < $1.element.refreshRate })
+        }
+
+        func pickTier2Rate(
+            from list: [(offset: Int, element: DisplayModeDescriptor)]
+        ) -> (offset: Int, element: DisplayModeDescriptor)? {
+            let positive = list.filter { $0.element.refreshRate > 0 }
+            guard !positive.isEmpty else { return list.first }
+
+            let near60 = positive.filter { $0.element.refreshRate >= 58.5 && $0.element.refreshRate <= 61.5 }
+            if !near60.isEmpty {
+                let targetHz = (original.refreshRate >= 58.5 && original.refreshRate <= 61.5) ? original.refreshRate : 60.0
+                if let best = near60.min(by: { abs($0.element.refreshRate - targetHz) < abs($1.element.refreshRate - targetHz) }) {
+                    return best
+                }
+            }
+            if original.refreshRate > 0 {
+                let atOrBelowOrig = positive.filter { $0.element.refreshRate <= original.refreshRate + 1.0 }
+                if let best = atOrBelowOrig.max(by: { $0.element.refreshRate < $1.element.refreshRate }) {
+                    return best
+                }
+                if let best = positive.min(by: { abs($0.element.refreshRate - original.refreshRate) < abs($1.element.refreshRate - original.refreshRate) }) {
+                    return best
+                }
+            }
+            return positive.min(by: { $0.element.refreshRate < $1.element.refreshRate })
         }
 
         // Tier 1: Same logical + pixel size, different refresh rate
@@ -192,7 +291,7 @@ enum RecoveryEngine {
         if !sameSizeOtherHz.isEmpty {
             let usableHz = sameSizeOtherHz.filter { $0.element.isUsableForDesktopGUI }
             let pool = usableHz.isEmpty ? sameSizeOtherHz : usableHz
-            if let chosen = pickLowestRate(from: pool) {
+            if let chosen = pickTier1Rate(from: pool) {
                 return ModeBounceChoice(index: chosen.offset, strategy: .refreshRate)
             }
         }
@@ -219,7 +318,7 @@ enum RecoveryEngine {
                     && m.pixelHeight == targetH
                     && m.pixelArea < original.pixelArea
             }
-            if let chosen = pickLowestRate(from: matches) {
+            if let chosen = pickTier2Rate(from: matches) {
                 return ModeBounceChoice(index: chosen.offset, strategy: .resolution)
             }
         }
@@ -233,7 +332,7 @@ enum RecoveryEngine {
                     && m.height == targetH
                     && m.pixelArea < original.pixelArea
             }
-            if let chosen = pickLowestRate(from: matches) {
+            if let chosen = pickTier2Rate(from: matches) {
                 return ModeBounceChoice(index: chosen.offset, strategy: .resolution)
             }
         }
@@ -250,7 +349,7 @@ enum RecoveryEngine {
             let pool = sameOrient.isEmpty ? smallerNonHiDPI : sameOrient
             if let maxArea = pool.map({ $0.element.pixelArea }).max() {
                 let topArea = pool.filter { $0.element.pixelArea == maxArea }
-                if let chosen = pickLowestRate(from: topArea) {
+                if let chosen = pickTier2Rate(from: topArea) {
                     return ModeBounceChoice(index: chosen.offset, strategy: .resolution)
                 }
             }
@@ -260,13 +359,13 @@ enum RecoveryEngine {
         let smallerAny = usableDifferent.filter { $0.element.pixelArea < original.pixelArea }
         if !smallerAny.isEmpty, let maxArea = smallerAny.map({ $0.element.pixelArea }).max() {
             let top = smallerAny.filter { $0.element.pixelArea == maxArea }
-            if let chosen = pickLowestRate(from: top) {
+            if let chosen = pickTier2Rate(from: top) {
                 return ModeBounceChoice(index: chosen.offset, strategy: .resolution)
             }
         }
         if let minArea = usableDifferent.map({ $0.element.pixelArea }).min() {
             let bottom = usableDifferent.filter { $0.element.pixelArea == minArea }
-            if let chosen = pickLowestRate(from: bottom) {
+            if let chosen = pickTier2Rate(from: bottom) {
                 return ModeBounceChoice(index: chosen.offset, strategy: .resolution)
             }
         }
@@ -307,7 +406,7 @@ enum RecoveryEngine {
         stormingPorts: [StormAnalysis] = [],
         holdSeconds: Double = 2.5,
         log: (String) -> Void
-    ) -> Bool {
+    ) -> ModeBounceResult {
         var displayCount: UInt32 = 0
         CGGetOnlineDisplayList(0, nil, &displayCount)
         var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
@@ -318,7 +417,7 @@ enum RecoveryEngine {
         let externalIDs = displays.filter { CGDisplayIsBuiltin($0) == 0 }
         guard !externalIDs.isEmpty else {
             log("ModeBounce: no online external displays found")
-            return false
+            return ModeBounceResult(bounced: false, usedResolutionFallback: false, allRestored: true)
         }
 
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
@@ -385,7 +484,9 @@ enum RecoveryEngine {
             ))
         }
 
-        guard !plans.isEmpty else { return false }
+        guard !plans.isEmpty else {
+            return ModeBounceResult(bounced: false, usedResolutionFallback: false, allRestored: true)
+        }
 
         func applyBatch(_ apply: (CGDisplayConfigRef) -> Bool, label: String) -> Bool {
             var config: CGDisplayConfigRef?
@@ -407,6 +508,21 @@ enum RecoveryEngine {
             return true
         }
 
+        func lookupFreshOriginalMode(for plan: BouncePlan) -> CGDisplayMode {
+            if let freshModes = CGDisplayCopyAllDisplayModes(plan.id, opts) as? [CGDisplayMode] {
+                let descs = freshModes.map { DisplayModeDescriptor(cgMode: $0) }
+                if let idx = findMatchingModeIndex(target: plan.originalDesc, in: descs) {
+                    return freshModes[idx]
+                }
+            }
+            return plan.original
+        }
+
+        func isAtOriginalMode(_ plan: BouncePlan) -> Bool {
+            guard let current = CGDisplayCopyDisplayMode(plan.id) else { return false }
+            return DisplayModeDescriptor(cgMode: current).matches(plan.originalDesc)
+        }
+
         for p in plans {
             log("ModeBounce: \(p.label) \(p.originalDesc.formatted) -> \(p.targetDesc.formatted) [\(p.strategy.rawValue)] (hold \(holdSeconds)s)")
         }
@@ -424,48 +540,85 @@ enum RecoveryEngine {
             return !appliedPlans.isEmpty
         }, label: "bounce")
 
-        guard switchedDown else { return false }
+        guard switchedDown else {
+            return ModeBounceResult(bounced: false, usedResolutionFallback: false, allRestored: true)
+        }
+        let usedResFallback = appliedPlans.contains { $0.strategy == .resolution }
         Thread.sleep(forTimeInterval: holdSeconds)
 
         for p in appliedPlans {
             log("ModeBounce: restoring \(p.label) -> \(p.originalDesc.formatted)")
         }
 
+        // Query fresh CGDisplayMode objects at restore time (resolution switches can invalidate pre-bounce mode handles)
+        var configuredInBatch = Set<CGDirectDisplayID>()
         let batchRestored = applyBatch({ cfg in
-            var anyConfigured = false
             for p in appliedPlans {
-                let err = CGConfigureDisplayWithDisplayMode(cfg, p.id, p.original, nil)
+                let freshMode = lookupFreshOriginalMode(for: p)
+                let err = CGConfigureDisplayWithDisplayMode(cfg, p.id, freshMode, nil)
                 if err == .success {
-                    anyConfigured = true
+                    configuredInBatch.insert(p.id)
                 } else {
                     log("ModeBounce: restore mode on \(p.label) failed: \(err.rawValue)")
                 }
             }
-            return anyConfigured
+            return !configuredInBatch.isEmpty
         }, label: "restore")
 
         if batchRestored {
-            return true
+            Thread.sleep(forTimeInterval: 0.3)
         }
 
-        // Safety fallback: restore each display individually if the combined transaction failed
-        var allIndividuallyRestored = true
-        for p in appliedPlans {
-            let ok = applyBatch({ cfg in
-                let err = CGConfigureDisplayWithDisplayMode(cfg, p.id, p.original, nil)
-                if err != .success {
-                    log("ModeBounce: individual restore on \(p.label) failed: \(err.rawValue)")
-                    return false
-                }
-                return true
-            }, label: "restore-\(p.id)")
-            if !ok { allIndividuallyRestored = false }
+        // Verify EVERY bounced display actually returned to its original mode; retry any stragglers individually
+        let pendingRestore = appliedPlans.filter { p in
+            !batchRestored || !configuredInBatch.contains(p.id) || !isAtOriginalMode(p)
         }
-        return allIndividuallyRestored
+        guard !pendingRestore.isEmpty else {
+            return ModeBounceResult(bounced: true, usedResolutionFallback: usedResFallback, allRestored: true)
+        }
+
+        let retryDelays = [0.8, 1.5, 2.5]
+        var allRestored = true
+        for p in pendingRestore {
+            var restored = false
+            for (attemptIdx, delay) in retryDelays.enumerated() {
+                Thread.sleep(forTimeInterval: delay)
+                if isAtOriginalMode(p) {
+                    log("ModeBounce: \(p.label) settled back to \(p.originalDesc.formatted)")
+                    restored = true
+                    break
+                }
+                let attempt = attemptIdx + 1
+                let freshMode = lookupFreshOriginalMode(for: p)
+                let ok = applyBatch({ cfg in
+                    let err = CGConfigureDisplayWithDisplayMode(cfg, p.id, freshMode, nil)
+                    if err != .success {
+                        log("ModeBounce: individual restore retry \(attempt) on \(p.label) failed: \(err.rawValue)")
+                        return false
+                    }
+                    return true
+                }, label: "restore-\(p.id)-retry\(attempt)")
+                if ok {
+                    Thread.sleep(forTimeInterval: 0.3)
+                    if isAtOriginalMode(p) {
+                        log("ModeBounce: restored \(p.label) -> \(p.originalDesc.formatted) on retry \(attempt)")
+                        restored = true
+                        break
+                    }
+                }
+            }
+            if !restored {
+                log("ModeBounce: WARNING: \(p.label) did not restore to \(p.originalDesc.formatted) after retries")
+                allRestored = false
+            }
+        }
+        return ModeBounceResult(bounced: true, usedResolutionFallback: usedResFallback, allRestored: allRestored)
     }
 
-    /// Runs the escalating 2-step recovery sequence (Step 1: refresh-rate or resolution mode bounce,
-    /// Step 2 fallback: DisplayPort link sleep/wake via pmset + caffeinate).
+    /// Runs the escalating 2-step recovery sequence:
+    /// - Step 1: Refresh-rate or resolution mode bounce (always runs for both auto and manual recovery).
+    /// - Step 2: DisplayPort link sleep/wake via pmset + caffeinate (automatic wake recovery only;
+    ///   never triggered on manual recovery so clicking "Recover Display Now" / ⌃⌥⌘R won't lock the screen).
     static func runRecovery(
         stormingPorts: [StormAnalysis],
         manual: Bool,
@@ -473,47 +626,57 @@ enum RecoveryEngine {
         log: (String) -> Void
     ) -> RecoveryOutcome {
         // Step 1: Mode bounce (manual recovery always targets all external displays)
-        let step1OK = bounceExternalDisplayModes(
+        let step1 = bounceExternalDisplayModes(
             stormingPorts: manual ? [] : stormingPorts,
             holdSeconds: 2.5,
             log: log
         )
 
-        if step1OK {
-            // Allow restored mode to settle, snapshot EventTime baseline, then observe >5.01s
-            Thread.sleep(forTimeInterval: 1.2)
+        if step1.bounced {
+            // Allow restored mode to settle (longer after resolution fallback so monitor resync IRQs complete),
+            // snapshot EventTime baseline, then observe >5.01s for any continuing retry storm.
+            let settleSeconds = step1.usedResolutionFallback ? 3.0 : 1.5
+            Thread.sleep(forTimeInterval: settleSeconds)
             let baselines = Dictionary(
                 uniqueKeysWithValues: StormDetector.scanAllPorts().map { ($0.portName, $0.lastEventTime) }
             )
-            log("Step 1 settled; observing 6.0s for new double-IRQ pairs...")
+            log("Step 1 settled (\(settleSeconds)s); observing 6.0s for new double-IRQ pairs...")
             Thread.sleep(forTimeInterval: 6.0)
 
             let postStep1 = StormDetector.scanAllPorts(sinceEventTimeByPort: baselines)
             if let stillStorming = postStep1.first(where: { $0.storm }) {
+                if manual {
+                    log("Step 1 post-check still saw IRQs on \(stillStorming.portName) (\(stillStorming.reason)); skipping display-sleep fallback on manual recovery")
+                    return .failed(details: stillStorming.reason)
+                }
                 log("Step 1 did NOT clear storm on \(stillStorming.portName) (\(stillStorming.reason)) -> escalating to Step 2")
             } else {
-                log("Step 1 cleared storm (post-action quiet)")
+                log(step1.allRestored
+                    ? "Step 1 cleared storm (post-action quiet)"
+                    : "Step 1 cleared storm (post-action quiet; restore warning logged)")
                 return .recoveredStep1(details: "mode bounce cleared IRQ storm")
             }
         } else {
             log("Step 1 could not apply mode bounce")
             if manual {
-                let liveStorm = StormDetector.scanAllPorts().first(where: { $0.storm })
-                if liveStorm == nil {
-                    return .skipped(details: "mode bounce unavailable and no active storm detected")
-                }
+                return .skipped(details: "mode bounce unavailable")
             }
         }
 
-        // Step 2 fallback: Full DisplayPort link teardown & re-train (works even if CG mode change is blocked)
+        // Step 2 fallback (auto-recovery only): Full DisplayPort link teardown & re-train
         onBeforeStep2()
-        log("Step 2: pmset displaysleepnow -> 4.5s -> caffeinate -u -t 5")
+        log("Step 2: pmset displaysleepnow -> 4.5s -> caffeinate -u -t 1")
         runShell("/usr/bin/pmset", ["displaysleepnow"], log: log)
         Thread.sleep(forTimeInterval: 4.5)
-        runShell("/usr/bin/caffeinate", ["-u", "-t", "5"], log: log)
+        runShell("/usr/bin/caffeinate", ["-u", "-t", "1"], log: log)
 
-        Thread.sleep(forTimeInterval: 6.2)
-        let postStep2 = StormDetector.scanAllPorts()
+        // Wait for display wake to settle, then observe strictly NEW double-IRQ pairs (ignoring stale pre-Step-2 history)
+        Thread.sleep(forTimeInterval: 3.5)
+        let step2Baselines = Dictionary(
+            uniqueKeysWithValues: StormDetector.scanAllPorts().map { ($0.portName, $0.lastEventTime) }
+        )
+        Thread.sleep(forTimeInterval: 6.5)
+        let postStep2 = StormDetector.scanAllPorts(sinceEventTimeByPort: step2Baselines)
         if let stillStorming = postStep2.first(where: { $0.storm }) {
             log("Step 2 did NOT clear storm on \(stillStorming.portName) (\(stillStorming.reason))")
             return .failed(details: stillStorming.reason)
