@@ -114,6 +114,9 @@ struct ModeBounceResult: Equatable {
     let bounced: Bool
     let usedResolutionFallback: Bool
     let allRestored: Bool
+    /// Storming ports whose display(s) were all skipped for running below the HDMI 2.0
+    /// scrambling threshold (auto-recovery only).
+    var gatedPortKeys: Set<String> = []
 }
 
 enum BounceStrategy: String, Equatable {
@@ -152,6 +155,44 @@ enum RecoveryEngine {
         (1024, 768),
     ]
 
+    /// HDMI 2.0 turns on SCDC scrambling and the 1:40 TMDS clock ratio above this pixel clock.
+    /// The stuck wake this app fixes happens when that handshake fails, so modes at or below it
+    /// cannot have it.
+    static let hdmiScramblingThresholdMHz = 340.0
+
+    /// Upper-end blanking overhead used to estimate the wire pixel clock from the active area.
+    /// CTA-861 timings add ~19% (4K60 = 594 MHz), CVT reduced blanking ~9–12%, so this errs high:
+    /// a display near the threshold is treated as needing scrambling rather than skipped.
+    static let blankingOverhead = 1.2
+
+    /// Estimates the pixel clock (MHz) a mode puts on the wire, or nil when the refresh rate is unknown.
+    /// HiDPI modes render a larger backing store that is scaled to the panel, so the wire carries the
+    /// native timing. Scaled non-HiDPI modes may also be sent at the native timing, so the estimate
+    /// never goes below it.
+    static func estimatedPixelClockMHz(
+        mode: DisplayModeDescriptor,
+        nativePixelWidth: Int? = nil,
+        nativePixelHeight: Int? = nil
+    ) -> Double? {
+        guard mode.refreshRate > 0, mode.pixelArea > 0 else { return nil }
+        var wireArea = Double(mode.pixelArea)
+        if let nw = nativePixelWidth, let nh = nativePixelHeight, nw > 0, nh > 0 {
+            let nativeArea = Double(nw * nh)
+            wireArea = mode.isHiDPI ? nativeArea : max(wireArea, nativeArea)
+        }
+        return wireArea * mode.refreshRate * blankingOverhead / 1_000_000.0
+    }
+
+    /// True when the mode is (or might be) above the HDMI 2.0 scrambling threshold.
+    /// An unknown pixel clock counts as above, so it never blocks recovery.
+    static func needsScrambling(_ clockMHz: Double?) -> Bool {
+        (clockMHz ?? .infinity) > hdmiScramblingThresholdMHz
+    }
+
+    static func formatClock(_ clockMHz: Double?) -> String {
+        clockMHz.map { String(format: "≈%.0f MHz", $0) } ?? "pixel clock unknown"
+    }
+
     /// Matches a macOS `NSScreen.localizedName` against an IOKit `DisplayHints.ProductName`,
     /// including duplicate-display suffixes like `"LG ULTRAGEAR (1)"`.
     static func displayNameMatches(screenName: String, productName: String) -> Bool {
@@ -174,45 +215,61 @@ enum RecoveryEngine {
 
         var matchedIDs: [CGDirectDisplayID] = []
         var seen = Set<CGDirectDisplayID>()
-
-        func add(_ id: CGDirectDisplayID) {
-            if seen.insert(id).inserted {
+        for port in stormingPorts {
+            for id in matchDisplays(for: port, in: displays) where seen.insert(id).inserted {
                 matchedIDs.append(id)
             }
         }
+        return matchedIDs.isEmpty ? displays.map(\.id) : matchedIDs
+    }
 
-        for port in stormingPorts {
-            var portMatches: [CGDirectDisplayID] = []
-
-            if let productName = port.productName, !productName.isEmpty {
-                portMatches = displays
-                    .filter { d in
-                        guard let name = d.name else { return false }
-                        return displayNameMatches(screenName: name, productName: productName)
-                    }
-                    .map(\.id)
-            }
-
-            if portMatches.isEmpty, let pw = port.maxWidth, let ph = port.maxHeight {
-                portMatches = displays
-                    .filter { d in
-                        let nativeMatch = (d.nativePixelWidth == pw && d.nativePixelHeight == ph)
-                            || (d.nativePixelWidth == ph && d.nativePixelHeight == pw)
-                        let pixelMatch = (d.pixelWidth == pw && d.pixelHeight == ph)
-                            || (d.pixelWidth == ph && d.pixelHeight == pw)
-                        let logicalMatch = (d.width == pw && d.height == ph)
-                            || (d.width == ph && d.height == pw)
-                        return nativeMatch || pixelMatch || logicalMatch
-                    }
-                    .map(\.id)
-            }
-
-            for id in portMatches {
-                add(id)
-            }
+    /// Displays that belong to one port: by monitor name first, then by native/current dimensions.
+    static func matchDisplays(
+        for port: StormAnalysis,
+        in displays: [OnlineDisplayInfo]
+    ) -> [CGDirectDisplayID] {
+        if let productName = port.productName, !productName.isEmpty {
+            let byName = displays
+                .filter { d in
+                    guard let name = d.name else { return false }
+                    return displayNameMatches(screenName: name, productName: productName)
+                }
+                .map(\.id)
+            if !byName.isEmpty { return byName }
         }
 
-        return matchedIDs.isEmpty ? displays.map(\.id) : matchedIDs
+        guard let pw = port.maxWidth, let ph = port.maxHeight else { return [] }
+        return displays
+            .filter { d in
+                let nativeMatch = (d.nativePixelWidth == pw && d.nativePixelHeight == ph)
+                    || (d.nativePixelWidth == ph && d.nativePixelHeight == pw)
+                let pixelMatch = (d.pixelWidth == pw && d.pixelHeight == ph)
+                    || (d.pixelWidth == ph && d.pixelHeight == pw)
+                let logicalMatch = (d.width == pw && d.height == ph)
+                    || (d.width == ph && d.height == pw)
+                return nativeMatch || pixelMatch || logicalMatch
+            }
+            .map(\.id)
+    }
+
+    /// Storming ports whose displays were all skipped (`gatedIDs`). A port that matches no display
+    /// was targeted through the all-displays fallback, so it counts as gated when every target was.
+    static func gatedPortKeys(
+        stormingPorts: [StormAnalysis],
+        displays: [OnlineDisplayInfo],
+        targets: [CGDirectDisplayID],
+        gatedIDs: Set<CGDirectDisplayID>
+    ) -> Set<String> {
+        guard !gatedIDs.isEmpty else { return [] }
+        var result = Set<String>()
+        for port in stormingPorts {
+            let matched = matchDisplays(for: port, in: displays)
+            let ids = matched.isEmpty ? targets : matched
+            if !ids.isEmpty && ids.allSatisfy({ gatedIDs.contains($0) }) {
+                result.insert(port.portKey)
+            }
+        }
+        return result
     }
 
     /// Ranks all matching mode indices in a freshly queried mode list for restoring `target`.
@@ -282,15 +339,21 @@ enum RecoveryEngine {
     }
 
     /// Chooses the best temporary bounce mode for a display:
-    /// 1. Refresh-rate bounce at identical logical + pixel resolution (zero window rearrangement),
-    ///    preferring standard ~60Hz when dropping from high refresh (>61Hz) or a lower PC rate
-    ///    (>=29Hz, e.g. 30Hz on 4K60) to drop pixel clock below 340 MHz without grabbing 24Hz/50Hz TV modes.
-    /// 2. Resolution bounce fallback when no alternate refresh rate exists, preferring standard
+    /// 1. Refresh-rate bounce at identical logical + pixel resolution (zero window rearrangement).
+    ///    Only lower rates are used, preferring one whose estimated pixel clock drops below 340 MHz
+    ///    (so scrambling actually turns off and back on): standard ~60Hz first, then the highest
+    ///    PC rate (>=29Hz, e.g. 30Hz on 4K60), avoiding 24Hz cinema timings.
+    ///    With no lower rate, a step up is used only when `allowUpwardRefresh` is true; going up
+    ///    keeps scrambling on, so it is a weaker kick than a drop.
+    /// 2. Resolution bounce fallback when no usable alternate refresh rate exists, preferring standard
     ///    non-HiDPI CEA/VESA lower hardware timings (e.g., 1920x1080 or 1280x720) at standard ~60Hz
     ///    (avoiding interlaced/TV/stretched/unsafe modes and PAL 50Hz / cinema 24Hz timings).
     static func chooseBounceMode(
         original: DisplayModeDescriptor,
-        candidates: [DisplayModeDescriptor]
+        candidates: [DisplayModeDescriptor],
+        nativePixelWidth: Int? = nil,
+        nativePixelHeight: Int? = nil,
+        allowUpwardRefresh: Bool = true
     ) -> ModeBounceChoice? {
         func preferCleanModes(
             _ list: [(offset: Int, element: DisplayModeDescriptor)]
@@ -309,33 +372,38 @@ enum RecoveryEngine {
         ) -> (offset: Int, element: DisplayModeDescriptor)? {
             let list = preferCleanModes(rawList)
             let positive = list.filter { $0.element.refreshRate > 0 }
-            guard !positive.isEmpty else { return list.first }
+            guard !positive.isEmpty else { return nil }
 
-            if original.refreshRate > 61.0 {
-                let near60 = positive.filter { $0.element.refreshRate >= 58.5 && $0.element.refreshRate <= 61.5 }
-                if let best = near60.min(by: { abs($0.element.refreshRate - 60.0) < abs($1.element.refreshRate - 60.0) }) {
-                    return best
-                }
-                let atLeast48 = positive.filter { $0.element.refreshRate >= 48.0 }
-                if let best = atLeast48.min(by: { $0.element.refreshRate < $1.element.refreshRate }) {
-                    return best
-                }
+            let lower = positive.filter { $0.element.refreshRate < original.refreshRate }
+            guard !lower.isEmpty else {
+                // No lower rate: the smallest step up, if allowed.
+                guard allowUpwardRefresh else { return nil }
                 return positive.min(by: { $0.element.refreshRate < $1.element.refreshRate })
             }
 
-            let lower = positive.filter { $0.element.refreshRate < original.refreshRate }
-            if !lower.isEmpty {
-                let pcLower = lower.filter { $0.element.refreshRate >= 29.0 }
-                let pool = pcLower.isEmpty ? lower : pcLower
-                if let best = pool.min(by: { $0.element.refreshRate < $1.element.refreshRate }) {
-                    return best
-                }
+            func near60(_ pool: [(offset: Int, element: DisplayModeDescriptor)]) -> (offset: Int, element: DisplayModeDescriptor)? {
+                pool
+                    .filter { $0.element.refreshRate >= 58.5 && $0.element.refreshRate <= 61.5 }
+                    .min(by: { abs($0.element.refreshRate - 60.0) < abs($1.element.refreshRate - 60.0) })
             }
-            let near60 = positive.filter { $0.element.refreshRate >= 58.5 && $0.element.refreshRate <= 61.5 }
-            if let best = near60.min(by: { abs($0.element.refreshRate - 60.0) < abs($1.element.refreshRate - 60.0) }) {
-                return best
+
+            // Prefer rates that cross below the scrambling threshold; among them ~60Hz, then the
+            // highest PC rate (smallest drop that still crosses), then the highest of the rest.
+            let crossing = lower.filter {
+                !needsScrambling(estimatedPixelClockMHz(
+                    mode: $0.element, nativePixelWidth: nativePixelWidth, nativePixelHeight: nativePixelHeight
+                ))
             }
-            return positive.min(by: { $0.element.refreshRate < $1.element.refreshRate })
+            if !crossing.isEmpty {
+                if let best = near60(crossing) { return best }
+                let pc = crossing.filter { $0.element.refreshRate >= 29.0 }
+                return (pc.isEmpty ? crossing : pc).max(by: { $0.element.refreshRate < $1.element.refreshRate })
+            }
+
+            // Nothing crosses: ~60Hz, then the lowest PC rate (closest to the threshold), then the lowest.
+            if let best = near60(lower) { return best }
+            let pc = lower.filter { $0.element.refreshRate >= 29.0 }
+            return (pc.isEmpty ? lower : pc).min(by: { $0.element.refreshRate < $1.element.refreshRate })
         }
 
         func pickTier2Rate(
@@ -488,50 +556,94 @@ enum RecoveryEngine {
         return nil
     }
 
-    /// Bounces refresh rate (or resolution as fallback when no alternate refresh rate exists)
-    /// on matching external display(s), forcing a clean SCDC/TMDS or DisplayPort timing reconfigure.
-    static func bounceExternalDisplayModes(
-        stormingPorts: [StormAnalysis] = [],
-        holdSeconds: Double = 2.5,
-        log: (String) -> Void
-    ) -> ModeBounceResult {
+    private struct ExternalDisplay {
+        let info: OnlineDisplayInfo
+        let original: CGDisplayMode
+        let all: [CGDisplayMode]
+
+        var label: String {
+            "display \(info.id)\(info.name.map { " (\($0))" } ?? "")"
+        }
+
+        var originalClockMHz: Double? {
+            estimatedPixelClockMHz(
+                mode: DisplayModeDescriptor(cgMode: original),
+                nativePixelWidth: info.nativePixelWidth,
+                nativePixelHeight: info.nativePixelHeight
+            )
+        }
+    }
+
+    private static let duplicateModesOption =
+        [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+
+    private static func onlineExternalDisplays() -> [ExternalDisplay] {
         var displayCount: UInt32 = 0
         CGGetOnlineDisplayList(0, nil, &displayCount)
         var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
         if displayCount > 0 {
             CGGetOnlineDisplayList(displayCount, &displays, &displayCount)
         }
-
         let externalIDs = displays.filter { CGDisplayIsBuiltin($0) == 0 }
-        guard !externalIDs.isEmpty else {
+        guard !externalIDs.isEmpty else { return [] }
+
+        let namesByID = screenNamesByDisplayID()
+        var result: [ExternalDisplay] = []
+        for extID in externalIDs {
+            guard let original = CGDisplayCopyDisplayMode(extID),
+                  let allModes = CGDisplayCopyAllDisplayModes(extID, duplicateModesOption) as? [CGDisplayMode] else {
+                continue
+            }
+            let native = nativePixelSize(from: allModes)
+            result.append(ExternalDisplay(
+                info: OnlineDisplayInfo(
+                    id: extID,
+                    name: namesByID[extID],
+                    width: original.width,
+                    height: original.height,
+                    pixelWidth: original.pixelWidth,
+                    pixelHeight: original.pixelHeight,
+                    nativePixelWidth: native?.0,
+                    nativePixelHeight: native?.1
+                ),
+                original: original,
+                all: allModes
+            ))
+        }
+        return result
+    }
+
+    /// One line per external display with its current mode and estimated pixel clock (for `--check`).
+    static func describeExternalDisplays() -> [String] {
+        onlineExternalDisplays().map { d in
+            let clock = d.originalClockMHz
+            let verdict = needsScrambling(clock)
+                ? "above 340 MHz: auto-recovery can bounce it"
+                : "at or below 340 MHz: auto-recovery leaves it alone"
+            return "\(d.label): \(DisplayModeDescriptor(cgMode: d.original).formatted) \(formatClock(clock)) (\(verdict))"
+        }
+    }
+
+    /// Bounces refresh rate (or resolution as fallback when no alternate refresh rate exists)
+    /// on matching external display(s), forcing a clean SCDC/TMDS or DisplayPort timing reconfigure.
+    /// - `stormingPorts` empty (manual with no storm seen, `--bounce`) targets every external display,
+    ///   but only gives a resolution change to displays above the scrambling threshold.
+    /// - `requireHighBandwidth` (auto-recovery) skips displays at or below the scrambling threshold:
+    ///   they cannot have the stuck HDMI 2.0 handshake, and bouncing them only risks stranding them.
+    static func bounceExternalDisplayModes(
+        stormingPorts: [StormAnalysis] = [],
+        requireHighBandwidth: Bool = false,
+        holdSeconds: Double = 2.5,
+        log: (String) -> Void
+    ) -> ModeBounceResult {
+        let externals = onlineExternalDisplays()
+        guard !externals.isEmpty else {
             log("ModeBounce: no online external displays found")
             return ModeBounceResult(bounced: false, usedResolutionFallback: false, allRestored: true)
         }
 
-        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
-        let namesByID = screenNamesByDisplayID()
-
-        var modeCache: [CGDirectDisplayID: (original: CGDisplayMode, all: [CGDisplayMode])] = [:]
-        var onlineInfos: [OnlineDisplayInfo] = []
-        for extID in externalIDs {
-            guard let original = CGDisplayCopyDisplayMode(extID),
-                  let allModes = CGDisplayCopyAllDisplayModes(extID, opts) as? [CGDisplayMode] else {
-                continue
-            }
-            modeCache[extID] = (original, allModes)
-            let native = nativePixelSize(from: allModes)
-            onlineInfos.append(OnlineDisplayInfo(
-                id: extID,
-                name: namesByID[extID],
-                width: original.width,
-                height: original.height,
-                pixelWidth: original.pixelWidth,
-                pixelHeight: original.pixelHeight,
-                nativePixelWidth: native?.0,
-                nativePixelHeight: native?.1
-            ))
-        }
-
+        let opts = duplicateModesOption
+        let onlineInfos = externals.map(\.info)
         let targets = selectTargetDisplays(displays: onlineInfos, stormingPorts: stormingPorts)
 
         struct BouncePlan {
@@ -539,41 +651,72 @@ enum RecoveryEngine {
             let label: String
             let original: CGDisplayMode
             let originalDesc: DisplayModeDescriptor
+            let originalClock: Double?
             let target: CGDisplayMode
             let targetDesc: DisplayModeDescriptor
+            let targetClock: Double?
             let strategy: BounceStrategy
         }
 
         var plans: [BouncePlan] = []
+        var gatedIDs = Set<CGDirectDisplayID>()
         for extID in targets {
-            guard let cached = modeCache[extID] else { continue }
-            let origDesc = DisplayModeDescriptor(cgMode: cached.original)
-            let candidateDescs = cached.all.map { DisplayModeDescriptor(cgMode: $0) }
-            let nameSuffix = namesByID[extID].map { " (\($0))" } ?? ""
-            let label = "display \(extID)\(nameSuffix)"
+            guard let display = externals.first(where: { $0.info.id == extID }) else { continue }
+            let origDesc = DisplayModeDescriptor(cgMode: display.original)
+            let candidateDescs = display.all.map { DisplayModeDescriptor(cgMode: $0) }
+            let label = display.label
+            let origClock = display.originalClockMHz
+            let highBandwidth = needsScrambling(origClock)
 
-            guard let choice = chooseBounceMode(original: origDesc, candidates: candidateDescs) else {
-                log("ModeBounce: \(label) has no alternate refresh rate or resolution available from \(origDesc.formatted)")
+            if requireHighBandwidth && !highBandwidth {
+                log("ModeBounce: skipping \(label): \(origDesc.formatted) \(formatClock(origClock)) is at or below the 340 MHz HDMI 2.0 scrambling threshold, so it is not the stuck-wake case")
+                gatedIDs.insert(extID)
                 continue
             }
-            let targetMode = cached.all[choice.index]
+
+            // Going up keeps scrambling on, so it is only worth it on displays that never scramble.
+            guard let choice = chooseBounceMode(
+                original: origDesc,
+                candidates: candidateDescs,
+                nativePixelWidth: display.info.nativePixelWidth,
+                nativePixelHeight: display.info.nativePixelHeight,
+                allowUpwardRefresh: !highBandwidth
+            ) else {
+                log("ModeBounce: \(label) has no usable alternate refresh rate or resolution from \(origDesc.formatted)")
+                continue
+            }
+            if choice.strategy == .resolution && !highBandwidth && stormingPorts.isEmpty {
+                log("ModeBounce: skipping \(label): no alternate refresh rate, and no storm was seen on this \(formatClock(origClock)) display, so it does not get a resolution change")
+                continue
+            }
             let targetDesc = candidateDescs[choice.index]
             if choice.strategy == .resolution {
-                log("ModeBounce: \(label) has no alternate refresh rate at \(origDesc.formatted); using resolution fallback")
+                log("ModeBounce: \(label) has no usable lower refresh rate at \(origDesc.formatted); using resolution fallback")
             }
             plans.append(BouncePlan(
                 id: extID,
                 label: label,
-                original: cached.original,
+                original: display.original,
                 originalDesc: origDesc,
-                target: targetMode,
+                originalClock: origClock,
+                target: display.all[choice.index],
                 targetDesc: targetDesc,
+                targetClock: estimatedPixelClockMHz(
+                    mode: targetDesc,
+                    nativePixelWidth: choice.strategy == .refreshRate ? display.info.nativePixelWidth : nil,
+                    nativePixelHeight: choice.strategy == .refreshRate ? display.info.nativePixelHeight : nil
+                ),
                 strategy: choice.strategy
             ))
         }
 
+        let gatedPorts = gatedPortKeys(
+            stormingPorts: stormingPorts, displays: onlineInfos, targets: targets, gatedIDs: gatedIDs
+        )
         guard !plans.isEmpty else {
-            return ModeBounceResult(bounced: false, usedResolutionFallback: false, allRestored: true)
+            return ModeBounceResult(
+                bounced: false, usedResolutionFallback: false, allRestored: true, gatedPortKeys: gatedPorts
+            )
         }
 
         func applyBatch(_ apply: (CGDisplayConfigRef) -> Bool, label: String) -> Bool {
@@ -680,10 +823,17 @@ enum RecoveryEngine {
         }
 
         for p in plans {
+            let clocks = "\(formatClock(p.originalClock)) -> \(formatClock(p.targetClock))"
             if p.strategy == .resolution {
-                log("ModeBounce: \(p.label) \(p.originalDesc.formatted) (id=\(p.originalDesc.ioDisplayModeID) flags=\(String(format: "0x%x", p.originalDesc.ioFlags))) -> \(p.targetDesc.formatted) (id=\(p.targetDesc.ioDisplayModeID) flags=\(String(format: "0x%x", p.targetDesc.ioFlags))) [resolution] (hold \(holdSeconds)s)")
+                log("ModeBounce: \(p.label) \(p.originalDesc.formatted) (id=\(p.originalDesc.ioDisplayModeID) flags=\(String(format: "0x%x", p.originalDesc.ioFlags))) -> \(p.targetDesc.formatted) (id=\(p.targetDesc.ioDisplayModeID) flags=\(String(format: "0x%x", p.targetDesc.ioFlags))) [resolution, \(clocks)] (hold \(holdSeconds)s)")
             } else {
-                log("ModeBounce: \(p.label) \(p.originalDesc.formatted) -> \(p.targetDesc.formatted) [\(p.strategy.rawValue)] (hold \(holdSeconds)s)")
+                var note = ""
+                if p.targetDesc.refreshRate > p.originalDesc.refreshRate {
+                    note = ", upward: no lower rate available"
+                } else if needsScrambling(p.originalClock) && needsScrambling(p.targetClock) {
+                    note = ", stays above 340 MHz: no lower rate crosses it"
+                }
+                log("ModeBounce: \(p.label) \(p.originalDesc.formatted) -> \(p.targetDesc.formatted) [\(p.strategy.rawValue), \(clocks)\(note)] (hold \(holdSeconds)s)")
             }
         }
 
@@ -701,7 +851,9 @@ enum RecoveryEngine {
         }, label: "bounce")
 
         guard switchedDown else {
-            return ModeBounceResult(bounced: false, usedResolutionFallback: false, allRestored: true)
+            return ModeBounceResult(
+                bounced: false, usedResolutionFallback: false, allRestored: true, gatedPortKeys: gatedPorts
+            )
         }
         let usedResFallback = appliedPlans.contains { $0.strategy == .resolution }
         Thread.sleep(forTimeInterval: holdSeconds)
@@ -737,10 +889,14 @@ enum RecoveryEngine {
             !batchRestored || !configuredInBatch.contains(p.id) || !isAtOriginalMode(p)
         }
         guard !pendingRestore.isEmpty else {
-            return ModeBounceResult(bounced: true, usedResolutionFallback: usedResFallback, allRestored: true)
+            return ModeBounceResult(
+                bounced: true, usedResolutionFallback: usedResFallback, allRestored: true, gatedPortKeys: gatedPorts
+            )
         }
 
-        let retryDelays = [0.5, 1.2]
+        // The last, longer round gives a monitor that dropped its mode list after the switch time
+        // to re-advertise the original mode.
+        let retryDelays = [0.5, 1.2, 2.5]
         var stillUnrestored: [BouncePlan] = []
         for p in pendingRestore {
             logRestoreDiagnostics(for: p)
@@ -773,12 +929,21 @@ enum RecoveryEngine {
                         log("ModeBounce: retry \(round) tx on \(p.label) (src=\(c.source) id=\(c.desc.ioDisplayModeID)) failed: \(txErr.rawValue)")
                     }
 
-                    // Method 2: Direct CGDisplaySetDisplayMode (bypasses transaction staging)
+                    // Method 2: Direct CGDisplaySetDisplayMode (bypasses transaction staging).
+                    // macOS ties this change to our process and puts the display back to its saved
+                    // setting when we exit, so commit the restored mode for the session afterwards.
                     let directErr = CGDisplaySetDisplayMode(p.id, c.mode, nil)
                     if directErr == .success {
                         Thread.sleep(forTimeInterval: 0.3)
                         if isAtOriginalMode(p) {
-                            log("ModeBounce: restored \(p.label) -> \(p.originalDesc.formatted) via CGDisplaySetDisplayMode (round \(round) src=\(c.source) id=\(c.desc.ioDisplayModeID))")
+                            let committed = applyBatch({ cfg in
+                                CGConfigureDisplayWithDisplayMode(cfg, p.id, c.mode, nil) == .success
+                            }, label: "commit-\(p.id)")
+                            if committed {
+                                log("ModeBounce: restored \(p.label) -> \(p.originalDesc.formatted) via CGDisplaySetDisplayMode, committed for the session (round \(round) src=\(c.source) id=\(c.desc.ioDisplayModeID))")
+                            } else {
+                                log("ModeBounce: WARNING: restored \(p.label) -> \(p.originalDesc.formatted) via CGDisplaySetDisplayMode only (round \(round) src=\(c.source) id=\(c.desc.ioDisplayModeID)); macOS will put it back to its saved display setting when HDMI Wake Guard quits")
+                            }
                             restored = true
                             break
                         }
@@ -794,96 +959,139 @@ enum RecoveryEngine {
             }
         }
 
-        // Method 3 (last resort): Revert our .forSession change back to the user's saved permanent config
-        var allRestored = stillUnrestored.isEmpty
-        if !stillUnrestored.isEmpty {
-            let names = stillUnrestored.map(\.label).joined(separator: ", ")
-            log("ModeBounce: direct restore failed for \(names); trying CGRestorePermanentDisplayConfiguration()")
-            CGRestorePermanentDisplayConfiguration()
-            Thread.sleep(forTimeInterval: 0.6)
-
-            allRestored = true
-            for p in stillUnrestored {
-                if isAtOriginalMode(p) {
-                    log("ModeBounce: restored \(p.label) -> \(p.originalDesc.formatted) via CGRestorePermanentDisplayConfiguration()")
-                } else {
-                    let curStr = CGDisplayCopyDisplayMode(p.id).map { DisplayModeDescriptor(cgMode: $0).debugSummary } ?? "nil"
-                    log("ModeBounce: WARNING: \(p.label) still at [\(curStr)] after CGRestorePermanentDisplayConfiguration() (expected \(p.originalDesc.formatted))")
-                    allRestored = false
-                }
-            }
+        // No CGRestorePermanentDisplayConfiguration() here: it resets every display's session
+        // settings (built-in display, other monitors, tools like BetterDisplay), not just this one.
+        for p in stillUnrestored {
+            let curStr = CGDisplayCopyDisplayMode(p.id).map { DisplayModeDescriptor(cgMode: $0).debugSummary } ?? "nil"
+            log("ModeBounce: WARNING: could not restore \(p.label): still at [\(curStr)], expected \(p.originalDesc.formatted). Choose the resolution in System Settings > Displays.")
         }
-        return ModeBounceResult(bounced: true, usedResolutionFallback: usedResFallback, allRestored: allRestored)
+        return ModeBounceResult(
+            bounced: true,
+            usedResolutionFallback: usedResFallback,
+            allRestored: stillUnrestored.isEmpty,
+            gatedPortKeys: gatedPorts
+        )
     }
 
     /// Runs the escalating 2-step recovery sequence:
-    /// - Step 1: Refresh-rate or resolution mode bounce (always runs for both auto and manual recovery).
+    /// - Step 1: Refresh-rate or resolution mode bounce (auto and manual recovery).
     /// - Step 2: DisplayPort link sleep/wake via pmset + caffeinate (automatic wake recovery only;
     ///   never triggered on manual recovery so clicking "Recover Display Now" / ⌃⌥⌘R won't lock the screen).
+    ///
+    /// After each step only the ports being recovered are checked, and a step only counts as failed
+    /// when the storm keeps repeating (see `observeForStorm`), not on a single burst of resync IRQs.
+    /// `shouldContinueToStep2` is asked right before Step 2; returning false stops the recovery
+    /// (e.g. Auto-Recover was turned off meanwhile).
     static func runRecovery(
         stormingPorts: [StormAnalysis],
         manual: Bool,
-        onBeforeStep2: () -> Void,
+        shouldContinueToStep2: () -> Bool,
         log: (String) -> Void
     ) -> RecoveryOutcome {
-        // Step 1: Mode bounce (manual recovery always targets all external displays)
+        var targetPorts = stormingPorts
+        if manual {
+            let candidates = StormDetector.scanAllPorts().filter(\.storm)
+            if candidates.isEmpty {
+                log("Manual recovery: no storm signature on any port; bouncing all external displays")
+            } else {
+                log("Manual recovery: storm signature on \(candidates.map(\.label).joined(separator: ", ")); targeting those displays")
+                targetPorts = candidates
+            }
+        }
+
+        // Step 1: Mode bounce. Auto-recovery leaves displays at or below the scrambling threshold alone.
         let step1 = bounceExternalDisplayModes(
-            stormingPorts: manual ? [] : stormingPorts,
+            stormingPorts: targetPorts,
+            requireHighBandwidth: !manual,
             holdSeconds: 2.5,
             log: log
         )
 
+        let watchPorts = targetPorts.filter { !step1.gatedPortKeys.contains($0.portKey) }
+        if !targetPorts.isEmpty && watchPorts.isEmpty {
+            log("No recovery needed: every storming display runs at or below the 340 MHz HDMI 2.0 scrambling threshold")
+            return .skipped(details: "storming display(s) at or below the HDMI 2.0 scrambling threshold")
+        }
+
         if step1.bounced {
-            // Allow restored mode to settle (longer after resolution fallback so monitor resync IRQs complete),
-            // snapshot EventTime baseline, then observe >5.01s for any continuing retry storm.
+            // Allow restored mode to settle (longer after resolution fallback so monitor resync IRQs complete)
             let settleSeconds = step1.usedResolutionFallback ? 3.0 : 1.5
             Thread.sleep(forTimeInterval: settleSeconds)
-            let baselines = Dictionary(
-                uniqueKeysWithValues: StormDetector.scanAllPorts().map { ($0.portName, $0.lastEventTime) }
-            )
-            log("Step 1 settled (\(settleSeconds)s); observing 6.0s for new double-IRQ pairs...")
-            Thread.sleep(forTimeInterval: 6.0)
+            log("Step 1 settled (\(settleSeconds)s)")
 
-            let postStep1 = StormDetector.scanAllPorts(sinceEventTimeByPort: baselines)
-            if let stillStorming = postStep1.first(where: { $0.storm }) {
+            if let stillStorming = observeForStorm(watch: watchPorts, seconds: 6.0, phase: "Step 1", log: log) {
                 if manual {
-                    log("Step 1 post-check still saw IRQs on \(stillStorming.portName) (\(stillStorming.reason)); skipping display-sleep fallback on manual recovery")
-                    return .failed(details: stillStorming.reason)
+                    log("Step 1 post-check: IRQ bursts still repeating on \(stillStorming.label) (\(stillStorming.reason)); manual recovery does not use the display-sleep fallback")
+                    return .failed(details: "\(stillStorming.label): \(stillStorming.reason)")
                 }
-                log("Step 1 did NOT clear storm on \(stillStorming.portName) (\(stillStorming.reason)) -> escalating to Step 2")
+                log("Step 1 did NOT clear storm on \(stillStorming.label) (\(stillStorming.reason)) -> escalating to Step 2")
             } else {
                 log(step1.allRestored
-                    ? "Step 1 cleared storm (post-action quiet)"
-                    : "Step 1 cleared storm (post-action quiet; restore warning logged)")
+                    ? "Step 1 cleared storm (no repeating IRQ bursts)"
+                    : "Step 1 cleared storm (no repeating IRQ bursts; restore warning logged)")
                 return .recoveredStep1(details: "mode bounce cleared IRQ storm")
             }
         } else {
             log("Step 1 could not apply mode bounce")
             if manual {
-                return .skipped(details: "mode bounce unavailable")
+                return .skipped(details: "no external display needed or allowed a mode bounce")
             }
         }
 
         // Step 2 fallback (auto-recovery only): Full DisplayPort link teardown & re-train
-        onBeforeStep2()
+        guard shouldContinueToStep2() else {
+            log("Auto-Recover was turned off during recovery; skipping Step 2")
+            return .skipped(details: "Auto-Recover turned off before Step 2")
+        }
         log("Step 2: pmset displaysleepnow -> 4.5s -> caffeinate -u -t 1")
         runShell("/usr/bin/pmset", ["displaysleepnow"], log: log)
         Thread.sleep(forTimeInterval: 4.5)
         runShell("/usr/bin/caffeinate", ["-u", "-t", "1"], log: log)
 
-        // Wait for display wake to settle, then observe strictly NEW double-IRQ pairs (ignoring stale pre-Step-2 history)
+        // Wait for display wake to settle, then look only at IRQs after that (ignoring pre-Step-2 history)
         Thread.sleep(forTimeInterval: 3.5)
-        let step2Baselines = Dictionary(
-            uniqueKeysWithValues: StormDetector.scanAllPorts().map { ($0.portName, $0.lastEventTime) }
-        )
-        Thread.sleep(forTimeInterval: 6.5)
-        let postStep2 = StormDetector.scanAllPorts(sinceEventTimeByPort: step2Baselines)
-        if let stillStorming = postStep2.first(where: { $0.storm }) {
-            log("Step 2 did NOT clear storm on \(stillStorming.portName) (\(stillStorming.reason))")
-            return .failed(details: stillStorming.reason)
+        if let stillStorming = observeForStorm(watch: watchPorts, seconds: 6.5, phase: "Step 2", log: log) {
+            log("Step 2 did NOT clear storm on \(stillStorming.label) (\(stillStorming.reason))")
+            return .failed(details: "\(stillStorming.label): \(stillStorming.reason)")
         }
         log("Step 2 cleared storm")
         return .recoveredStep2(details: "DP sleep/wake cycle cleared IRQ storm")
+    }
+
+    /// Watches the given ports (all ports when `watch` is empty) for `seconds` and returns the first one
+    /// whose storm is still repeating, or nil.
+    ///
+    /// A mode change makes many monitors resync, which can emit one burst of double IRQs. So two or
+    /// more bursts in the window count as still storming; a single burst gets another
+    /// `StormDetector.repeatWindowSeconds` to repeat (a live storm repeats within 5.01 s) before
+    /// the step counts as failed.
+    private static func observeForStorm(
+        watch: [StormAnalysis],
+        seconds: Double,
+        phase: String,
+        log: (String) -> Void
+    ) -> StormAnalysis? {
+        let baselines = StormDetector.baselines(StormDetector.readExternalPorts())
+        let scope = watch.isEmpty ? "all external ports" : watch.map(\.label).joined(separator: ", ")
+        log("\(phase): watching \(scope) for \(seconds)s for repeating double-IRQ bursts...")
+        Thread.sleep(forTimeInterval: seconds)
+
+        var results = StormDetector.analyzeSince(
+            ports: StormDetector.readExternalPorts(), baselines: baselines, watch: watch
+        )
+        if let stillStorming = results.first(where: { $0.storm }) {
+            return stillStorming
+        }
+        let singleBurst = results.filter { $0.burstCount == 1 }
+        guard !singleBurst.isEmpty else { return nil }
+
+        let names = singleBurst.map(\.label).joined(separator: ", ")
+        log("\(phase): one IRQ burst on \(names) (often the monitor resyncing); watching \(StormDetector.repeatWindowSeconds)s more to see if it repeats")
+        Thread.sleep(forTimeInterval: StormDetector.repeatWindowSeconds)
+        results = StormDetector.analyzeSince(
+            ports: StormDetector.readExternalPorts(), baselines: baselines, watch: watch
+        )
+        return results.first(where: { $0.storm })
     }
 
     @discardableResult

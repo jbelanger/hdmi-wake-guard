@@ -114,9 +114,9 @@ enum StormDetectorTests {
         let baselineTicks = UInt64(19.0 * Double(sec))
         assertEq(StormDetector.analyze(port: postQuiet, sinceEventTime: baselineTicks, timebase: tb24MHz).storm, false, "post-action single IRQs must register as recovered")
 
-        // 7. Post-step verification: new double pair after baseline -> still storming
-        let postStillStorming = DPPortSnapshot(
-            portName: "test_post_storm", productName: "Test Monitor", maxWidth: 3840, maxHeight: 1600,
+        // 7. Post-step verification: ONE new double pair after baseline is the monitor resyncing, not a storm
+        let postSinglePair = DPPortSnapshot(
+            portName: "test_post_single", productName: "Test Monitor", maxWidth: 3840, maxHeight: 1600,
             events: [
                 makeState(10.0, "LaneCount", 4),
                 makeIRQ(14.73),
@@ -125,7 +125,33 @@ enum StormDetectorTests {
                 makeIRQ(24.012),
             ]
         )
-        assertEq(StormDetector.analyze(port: postStillStorming, sinceEventTime: baselineTicks, timebase: tb24MHz).storm, true, "new double-IRQ pair after baseline must register as still storming")
+        let postSingle = StormDetector.analyze(port: postSinglePair, sinceEventTime: baselineTicks, timebase: tb24MHz)
+        assertEq(postSingle.storm, false, "a single new double-IRQ burst after a mode change must not count as still storming")
+        assertEq(postSingle.burstCount, 1, "a single new double-IRQ pair is one burst")
+        assertEq(postSingle.doublePairOffsetsSec, [5.0], "post-action pair offsets are seconds after the baseline (not ms gaps)")
+
+        // 7b. Post-step verification: bursts that keep repeating ~5s apart -> still storming
+        let postRepeating = DPPortSnapshot(
+            portName: "test_post_storm", productName: "Test Monitor", maxWidth: 3840, maxHeight: 1600,
+            events: postSinglePair.events + [makeIRQ(29.01), makeIRQ(29.021)]
+        )
+        let postRepeat = StormDetector.analyze(port: postRepeating, sinceEventTime: baselineTicks, timebase: tb24MHz)
+        assertEq(postRepeat.storm, true, "two new bursts ~5s apart after baseline must register as still storming")
+        assertEq(postRepeat.doublePairOffsetsSec, [5.0, 10.01], "repeating burst offsets")
+
+        // 7c. Post-step verification: several pairs within one second are a single resync burst
+        let postResyncBurst = DPPortSnapshot(
+            portName: "test_post_resync", productName: "Test Monitor", maxWidth: 3840, maxHeight: 1600,
+            events: [
+                makeState(10.0, "LaneCount", 4),
+                makeIRQ(24.00), makeIRQ(24.012),
+                makeIRQ(24.30), makeIRQ(24.311),
+                makeIRQ(24.70), makeIRQ(24.712),
+            ]
+        )
+        let resync = StormDetector.analyze(port: postResyncBurst, sinceEventTime: baselineTicks, timebase: tb24MHz)
+        assertEq(resync.burstCount, 1, "pairs less than 1s apart merge into one burst")
+        assertEq(resync.storm, false, "one resync burst of several pairs must not count as still storming")
 
         // 8. ModeBounce Tier 1: refresh-rate bounce wins when an alternate rate exists (picks lowest Hz)
         let orig120 = DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 120.0)
@@ -330,6 +356,150 @@ enum StormDetectorTests {
             "relaxed lookup must prefer matching HiDPI state (non-HiDPI) first"
         )
 
-        print("ALL 20 unit tests (StormDetector + RecoveryEngine) PASSED.")
+        // 21. Wake inspection only looks at the window after link-up: pairs hours later on a link that
+        //     stayed up (dock kept DP alive through display sleep) are not a wake storm.
+        let staleLinkUp = DPPortSnapshot(
+            portName: "test_stale_link", productName: "Test Monitor", maxWidth: 3840, maxHeight: 1600,
+            events: [
+                makeState(10.0, "LaneCount", 4),
+                makeIRQ(11.29),
+                makeIRQ(13.26),
+                makeIRQ(5000.0), makeIRQ(5000.011),
+                makeIRQ(5004.0), makeIRQ(5004.011),
+            ]
+        )
+        let stale = StormDetector.analyze(port: staleLinkUp, timebase: tb24MHz)
+        assertEq(stale.storm, false, "pairs long after link-up must not count toward a wake storm")
+        assertEq(stale.reason, "clean", "stale link-up reason")
+
+        // 22. Confirmation: a wake candidate only counts if the storm is still repeating
+        let lgPort = DPPortSnapshot(
+            portName: "dcp#a", productName: "LG ULTRAGEAR", maxWidth: 2560, maxHeight: 1440,
+            events: stuckMulti.events, registryID: 0xA
+        )
+        let otherPort = DPPortSnapshot(
+            portName: "dcp#b", productName: "27GL850", maxWidth: 2560, maxHeight: 1440,
+            events: healthy.events, registryID: 0xB
+        )
+        let lgCandidate = StormDetector.analyze(port: lgPort, timebase: tb24MHz)
+        assertEq(lgCandidate.storm, true, "multi-pair wake is a candidate")
+        assertEq(lgCandidate.portKey, "a", "port key comes from the registry entry ID")
+        let lgLater = DPPortSnapshot(
+            portName: "dcp#a", productName: "LG ULTRAGEAR", maxWidth: 2560, maxHeight: 1440,
+            events: lgPort.events + [makeIRQ(24.05), makeIRQ(24.061)], registryID: 0xA
+        )
+        assertEq(
+            StormDetector.confirmStorms(candidates: [lgCandidate], in: [otherPort, lgLater], timebase: tb24MHz).map(\.label),
+            ["LG ULTRAGEAR"],
+            "candidate with a new pair since it was flagged is confirmed (matched by key, not list order)"
+        )
+        assertEq(
+            StormDetector.confirmStorms(candidates: [lgCandidate], in: [lgPort], timebase: tb24MHz).count,
+            0,
+            "candidate with no new pairs (stale or one-off) is not confirmed"
+        )
+        assertEq(
+            StormDetector.confirmStorms(candidates: [lgCandidate], in: [otherPort], timebase: tb24MHz).count,
+            0,
+            "candidate whose port disappeared is not confirmed"
+        )
+
+        // 23. Post-action checks only watch the ports being recovered
+        let baselinesAB = StormDetector.baselines([lgPort, otherPort])
+        let lgRecreated = DPPortSnapshot(
+            portName: "dcp#c", productName: "LG ULTRAGEAR", maxWidth: 2560, maxHeight: 1440,
+            events: healthy.events, registryID: 0xC
+        )
+        assertEq(
+            StormDetector.portsToWatch([lgPort, otherPort], watch: [lgCandidate], baselines: baselinesAB).map(\.portKey),
+            ["a"],
+            "post-check watches only the storming port"
+        )
+        assertEq(
+            StormDetector.portsToWatch([otherPort, lgRecreated], watch: [lgCandidate], baselines: baselinesAB).map(\.portKey),
+            ["c"],
+            "a re-created port (new registry ID, same monitor) is still watched"
+        )
+        assertEq(
+            StormDetector.portsToWatch([lgPort, otherPort], watch: [], baselines: baselinesAB).map(\.portKey),
+            ["a", "b"],
+            "an empty watch list means all ports"
+        )
+        let otherStorming = DPPortSnapshot(
+            portName: "dcp#b", productName: "27GL850", maxWidth: 2560, maxHeight: 1440,
+            events: otherPort.events + [makeIRQ(30.0), makeIRQ(30.011), makeIRQ(35.0), makeIRQ(35.011)],
+            registryID: 0xB
+        )
+        let scoped = StormDetector.analyzeSince(
+            ports: [lgPort, otherStorming], baselines: baselinesAB, watch: [lgCandidate], timebase: tb24MHz
+        )
+        assertEq(scoped.map(\.portKey), ["a"], "analyzeSince reports only watched ports")
+        assertEq(scoped.contains { $0.storm }, false, "IRQs on another monitor must not fail the recovered port's check")
+
+        // 24. Pixel clock estimate vs the 340 MHz HDMI 2.0 scrambling threshold
+        func clock(_ m: DisplayModeDescriptor, _ nw: Int? = nil, _ nh: Int? = nil) -> Double? {
+            RecoveryEngine.estimatedPixelClockMHz(mode: m, nativePixelWidth: nw, nativePixelHeight: nh)
+        }
+        assertEq(RecoveryEngine.needsScrambling(clock(origSingleHz1440, 2560, 1440)), false, "1440p60 (27GL850) is below 340 MHz")
+        assertEq(RecoveryEngine.needsScrambling(clock(orig120, 2560, 1440)), true, "1440p120 is above 340 MHz")
+        let origAW85 = DisplayModeDescriptor(width: 3840, height: 1600, pixelWidth: 3840, pixelHeight: 1600, refreshRate: 85.0)
+        assertEq(RecoveryEngine.needsScrambling(clock(origAW85, 3840, 1600)), true, "3840x1600@85 (AW3821DW) is above 340 MHz")
+        let hidpi30 = DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 30.0)
+        assertEq(RecoveryEngine.needsScrambling(clock(hidpi30, 3840, 2160)), false, "HiDPI mode uses the panel's native timing (4K30), not the backing store")
+        assertEq(RecoveryEngine.needsScrambling(clock(orig120, 1920, 1080)), true, "a too-small native size never lowers the estimate below the mode itself")
+        let unknownHz = DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 0)
+        assertEq(clock(unknownHz) == nil, true, "unknown refresh rate gives no estimate")
+        assertEq(RecoveryEngine.needsScrambling(nil), true, "unknown pixel clock never blocks recovery")
+
+        // 25. Tier 1 prefers a lower rate that crosses below 340 MHz: AW3821DW 85Hz -> 30Hz, not 60Hz (~440 MHz)
+        let modesAW = [
+            origAW85,
+            DisplayModeDescriptor(width: 3840, height: 1600, pixelWidth: 3840, pixelHeight: 1600, refreshRate: 60.0),
+            DisplayModeDescriptor(width: 3840, height: 1600, pixelWidth: 3840, pixelHeight: 1600, refreshRate: 50.0),
+            DisplayModeDescriptor(width: 3840, height: 1600, pixelWidth: 3840, pixelHeight: 1600, refreshRate: 30.0),
+            DisplayModeDescriptor(width: 3840, height: 1600, pixelWidth: 3840, pixelHeight: 1600, refreshRate: 24.0),
+        ]
+        assertEq(
+            RecoveryEngine.chooseBounceMode(original: origAW85, candidates: modesAW, nativePixelWidth: 3840, nativePixelHeight: 1600),
+            ModeBounceChoice(index: 3, strategy: .refreshRate),
+            "85Hz ultrawide must bounce to 30Hz, the highest rate below 340 MHz"
+        )
+
+        // 26. Tier 1 upward bounce only when allowed; otherwise the resolution fallback
+        let orig1440at60 = DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 60.0)
+        let modesUpOnly = [
+            orig1440at60,
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 144.0),
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 120.0),
+            DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60.0),
+        ]
+        assertEq(
+            RecoveryEngine.chooseBounceMode(original: orig1440at60, candidates: modesUpOnly),
+            ModeBounceChoice(index: 2, strategy: .refreshRate),
+            "with no lower rate, an allowed upward bounce takes the smallest step up"
+        )
+        assertEq(
+            RecoveryEngine.chooseBounceMode(original: orig1440at60, candidates: modesUpOnly, allowUpwardRefresh: false),
+            ModeBounceChoice(index: 3, strategy: .resolution),
+            "with upward bounces disallowed, fall back to a lower resolution"
+        )
+
+        // 27. Gating: a storming port whose display is below the threshold is dropped; others are kept
+        let dispLG = OnlineDisplayInfo(id: 4, name: "LG ULTRAGEAR", width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, nativePixelWidth: 2560, nativePixelHeight: 1440)
+        let disp27 = OnlineDisplayInfo(id: 5, name: "27GL850", width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, nativePixelWidth: 2560, nativePixelHeight: 1440)
+        let storm27 = StormAnalysis(storm: true, portName: "p27", productName: "27GL850", maxWidth: 2560, maxHeight: 1440, reason: "multi", irqCount: 12, doublePairOffsetsSec: [1.62, 2.19], lastEventTime: 100, registryID: 0x27)
+        let stormUnnamed = StormAnalysis(storm: true, portName: "pX", productName: nil, maxWidth: nil, maxHeight: nil, reason: "late", irqCount: 3, doublePairOffsetsSec: [4.4], lastEventTime: 100)
+        assertEq(
+            RecoveryEngine.gatedPortKeys(stormingPorts: [stormLG, storm27, stormUnnamed], displays: [dispLG, disp27], targets: [4, 5], gatedIDs: [5]),
+            ["27"],
+            "only the port whose display was skipped is gated; an unmatched port stays watched while any target was bounced"
+        )
+        assertEq(
+            RecoveryEngine.gatedPortKeys(stormingPorts: [stormUnnamed], displays: [dispLG, disp27], targets: [4, 5], gatedIDs: [4, 5]),
+            ["pX"],
+            "an unmatched port is gated when every target display was skipped"
+        )
+
+        print("ALL unit tests (StormDetector + RecoveryEngine) PASSED.")
     }
 }

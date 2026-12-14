@@ -16,6 +16,15 @@ struct DPPortSnapshot {
     let maxWidth: Int?
     let maxHeight: Int?
     let events: [DPPortEvent]
+    /// IORegistry entry ID of the port service (0 when unknown, e.g. in tests).
+    var registryID: UInt64 = 0
+
+    /// Stable identity for matching the same port across scans. Several ports can share a
+    /// registry name (e.g. two `iop-dcpext0-nub` entries), and enumeration order is not
+    /// guaranteed, so the registry entry ID is used when available.
+    var portKey: String {
+        registryID != 0 ? String(registryID, radix: 16) : portName
+    }
 }
 
 struct StormAnalysis: Equatable {
@@ -26,11 +35,37 @@ struct StormAnalysis: Equatable {
     let maxHeight: Int?
     let reason: String
     let irqCount: Int
+    /// Mode B (wake): start of each double-IRQ pair, in seconds after link-up.
+    /// Mode A (post-action): start of each new double-IRQ pair, in seconds after the baseline event.
     let doublePairOffsetsSec: [Double]
     let lastEventTime: UInt64
+    var registryID: UInt64 = 0
+    /// Mode A only: number of distinct IRQ bursts (pairs less than `burstMergeSeconds` apart count once).
+    var burstCount: Int = 0
+
+    var portKey: String {
+        registryID != 0 ? String(registryID, radix: 16) : portName
+    }
+
+    /// Human-readable name for logs: the monitor name when known, else the port name.
+    var label: String {
+        productName ?? portName
+    }
 }
 
 enum StormDetector {
+    /// Mode B only counts IRQs this long after the most recent link-up. Without a limit, a link that
+    /// stayed up for hours (common on docks during display sleep) would count every pair since then.
+    static let wakeWindowSeconds = 30.0
+
+    /// Mode A merges double-IRQ pairs closer than this into one burst. A real stuck-wake storm repeats
+    /// every 3.5–5.01 s; a monitor resyncing after a mode change can emit several pairs back to back.
+    static let burstMergeSeconds = 1.0
+
+    /// How long to watch for a storm to repeat. The stuck-wake backoff is capped at 5.01 s, so a live
+    /// storm always emits another pair within this window.
+    static let repeatWindowSeconds = 5.5
+
     /// Converts a mach_absolute_time tick delta to seconds using the host's live timebase.
     /// (On Apple Silicon this is 125/3 ns per tick = 24 MHz.)
     static func ticksToSeconds(_ deltaTicks: UInt64, timebase: mach_timebase_info_data_t? = nil) -> Double {
@@ -62,7 +97,13 @@ enum StormDetector {
             var nameBuf = [CChar](repeating: 0, count: 128)
             IORegistryEntryGetName(svc, &nameBuf)
             let rawName = String(cString: nameBuf)
-            let portName = rawName.isEmpty ? "port_\(idx)" : "\(rawName)#\(idx)"
+
+            var entryID: UInt64 = 0
+            if IORegistryEntryGetRegistryEntryID(svc, &entryID) != KERN_SUCCESS {
+                entryID = 0
+            }
+            let suffix = entryID != 0 ? String(entryID, radix: 16) : String(idx)
+            let portName = rawName.isEmpty ? "port_\(suffix)" : "\(rawName)#\(suffix)"
 
             let hints = IORegistryEntryCreateCFProperty(
                 svc, "DisplayHints" as CFString, kCFAllocatorDefault, 0
@@ -99,11 +140,45 @@ enum StormDetector {
                     productName: productName,
                     maxWidth: maxW,
                     maxHeight: maxH,
-                    events: parsed
+                    events: parsed,
+                    registryID: entryID
                 ))
             }
         }
         return snapshots
+    }
+
+    /// Pairs up IRQ enqueue times: two IRQs at most 50 ms apart form one double-IRQ pair.
+    /// Returns the tick time of the first IRQ of each pair.
+    static func doublePairStarts(_ irqTicks: [UInt64], timebase: mach_timebase_info_data_t? = nil) -> [UInt64] {
+        var starts: [UInt64] = []
+        var i = 0
+        while i + 1 < irqTicks.count {
+            let dtSec = ticksToSeconds(irqTicks[i + 1] &- irqTicks[i], timebase: timebase)
+            if dtSec <= 0.050 {
+                starts.append(irqTicks[i])
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        return starts
+    }
+
+    /// Counts bursts in a sorted list of pair offsets: a pair less than `mergeSeconds` after the
+    /// previous pair belongs to the same burst.
+    static func burstCount(_ offsetsSec: [Double], mergeSeconds: Double = burstMergeSeconds) -> Int {
+        var count = 0
+        var previous: Double?
+        for offset in offsetsSec {
+            if let prev = previous, offset - prev < mergeSeconds {
+                previous = offset
+                continue
+            }
+            count += 1
+            previous = offset
+        }
+        return count
     }
 
     /// Analyzes a single port's EventLog for the stuck HDMI wake double-IRQ retry storm.
@@ -113,9 +188,14 @@ enum StormDetector {
     /// - Fresh cable hotplug: may emit 1 early double-IRQ pair (~2.2s) followed by clean completion.
     /// - Stuck wake: 1st IRQ (~1.3-2.1s), completion IRQ misses, then double-IRQ pairs
     ///   (10-15ms apart) begin at >=4.0s and repeat with exponential backoff capped at 5.0s.
+    ///
+    /// Mode B (`sinceEventTime == 0`) flags a wake *candidate*; callers confirm it is still live with
+    /// `confirmStorms` before acting. Mode A (`sinceEventTime > 0`) looks only at events after the
+    /// baseline and reports a storm when at least `minNewBursts` distinct bursts appeared.
     static func analyze(
         port: DPPortSnapshot,
         sinceEventTime: UInt64 = 0,
+        minNewBursts: Int = 2,
         timebase: mach_timebase_info_data_t? = nil
     ) -> StormAnalysis {
         let events = port.events
@@ -123,38 +203,42 @@ enum StormDetector {
             return StormAnalysis(
                 storm: false, portName: port.portName, productName: port.productName,
                 maxWidth: port.maxWidth, maxHeight: port.maxHeight,
-                reason: "no_events", irqCount: 0, doublePairOffsetsSec: [], lastEventTime: 0
+                reason: "no_events", irqCount: 0, doublePairOffsetsSec: [], lastEventTime: 0,
+                registryID: port.registryID
             )
         }
 
-        // Mode A: Post-recovery verification — check strictly for NEW double-IRQ pairs after baseline.
+        // Mode A: post-action check — only NEW double-IRQ pairs after the baseline count.
         if sinceEventTime > 0 {
             let newIrqTicks = events
                 .filter { $0.timeTicks > sinceEventTime && $0.action == "IRQ" && $0.queueOp == "Enqueue" }
                 .map { $0.timeTicks }
 
-            var pairGapsMs: [Double] = []
-            var i = 0
-            while i + 1 < newIrqTicks.count {
-                let dtSec = ticksToSeconds(newIrqTicks[i + 1] &- newIrqTicks[i], timebase: timebase)
-                if dtSec <= 0.050 {
-                    pairGapsMs.append((dtSec * 1000.0 * 10.0).rounded() / 10.0)
-                    i += 2
-                } else {
-                    i += 1
-                }
+            let offsetsSec = doublePairStarts(newIrqTicks, timebase: timebase).map {
+                (ticksToSeconds($0 &- sinceEventTime, timebase: timebase) * 100.0).rounded() / 100.0
             }
-            let storm = !pairGapsMs.isEmpty
+            let bursts = burstCount(offsetsSec)
+            let storm = bursts >= max(1, minNewBursts)
+            let reason: String
+            if storm {
+                reason = "post_action_irq_bursts(\(bursts))"
+            } else if bursts > 0 {
+                reason = "post_action_irq_bursts(\(bursts))_below_\(minNewBursts)"
+            } else {
+                reason = "post_action_quiet"
+            }
             return StormAnalysis(
                 storm: storm,
                 portName: port.portName,
                 productName: port.productName,
                 maxWidth: port.maxWidth,
                 maxHeight: port.maxHeight,
-                reason: storm ? "post_action_double_irq_pairs(\(pairGapsMs.count))" : "post_action_quiet",
+                reason: reason,
                 irqCount: newIrqTicks.count,
-                doublePairOffsetsSec: pairGapsMs,
-                lastEventTime: lastEventTime
+                doublePairOffsetsSec: offsetsSec,
+                lastEventTime: lastEventTime,
+                registryID: port.registryID,
+                burstCount: bursts
             )
         }
 
@@ -167,7 +251,8 @@ enum StormDetector {
                     storm: false, portName: port.portName, productName: port.productName,
                     maxWidth: port.maxWidth, maxHeight: port.maxHeight,
                     reason: "link_currently_down", irqCount: 0,
-                    doublePairOffsetsSec: [], lastEventTime: lastEventTime
+                    doublePairOffsetsSec: [], lastEventTime: lastEventTime,
+                    registryID: port.registryID
                 )
             }
             if ev.state == "LaneCount", let v = ev.stateValue, v > 0 {
@@ -181,24 +266,19 @@ enum StormDetector {
                 storm: false, portName: port.portName, productName: port.productName,
                 maxWidth: port.maxWidth, maxHeight: port.maxHeight,
                 reason: "no_link_up_found", irqCount: 0,
-                doublePairOffsetsSec: [], lastEventTime: lastEventTime
+                doublePairOffsetsSec: [], lastEventTime: lastEventTime,
+                registryID: port.registryID
             )
         }
 
         let upTime = events[upIdx].timeTicks
-        let irqOffsets = events[(upIdx + 1)...]
+        let irqTicks = events[(upIdx + 1)...]
             .filter { $0.action == "IRQ" && $0.queueOp == "Enqueue" }
-            .map { ticksToSeconds($0.timeTicks &- upTime, timebase: timebase) }
+            .map { $0.timeTicks }
+            .filter { ticksToSeconds($0 &- upTime, timebase: timebase) <= wakeWindowSeconds }
 
-        var pairStarts: [Double] = []
-        var i = 0
-        while i + 1 < irqOffsets.count {
-            if (irqOffsets[i + 1] - irqOffsets[i]) <= 0.050 {
-                pairStarts.append((irqOffsets[i] * 100.0).rounded() / 100.0)
-                i += 2
-            } else {
-                i += 1
-            }
+        let pairStarts = doublePairStarts(irqTicks, timebase: timebase).map {
+            (ticksToSeconds($0 &- upTime, timebase: timebase) * 100.0).rounded() / 100.0
         }
 
         let latePairs = pairStarts.filter { $0 >= 4.0 }
@@ -219,16 +299,93 @@ enum StormDetector {
             maxWidth: port.maxWidth,
             maxHeight: port.maxHeight,
             reason: reason,
-            irqCount: irqOffsets.count,
+            irqCount: irqTicks.count,
             doublePairOffsetsSec: pairStarts,
-            lastEventTime: lastEventTime
+            lastEventTime: lastEventTime,
+            registryID: port.registryID
         )
     }
 
-    /// Scans all active external DP ports and returns all analyses (plus any storming port first).
-    static func scanAllPorts(sinceEventTimeByPort: [String: UInt64] = [:]) -> [StormAnalysis] {
-        readExternalPorts().map { port in
-            analyze(port: port, sinceEventTime: sinceEventTimeByPort[port.portName] ?? 0)
+    /// Scans all active external DP ports in wake-inspection mode (Mode B).
+    static func scanAllPorts() -> [StormAnalysis] {
+        readExternalPorts().map { analyze(port: $0) }
+    }
+
+    /// Records each port's newest EventTime, keyed by `portKey`, as the baseline for a post-action check.
+    static func baselines(_ ports: [DPPortSnapshot]) -> [String: UInt64] {
+        var result: [String: UInt64] = [:]
+        for port in ports {
+            result[port.portKey] = max(result[port.portKey] ?? 0, port.events.last?.timeTicks ?? 0)
+        }
+        return result
+    }
+
+    /// Picks the ports a post-action check should look at. An empty `watch` list means all ports.
+    /// A port is watched when its key matches a watched port, or when it is new since the baseline
+    /// (re-created service, new registry ID) and carries the same monitor name as a watched port.
+    static func portsToWatch(
+        _ ports: [DPPortSnapshot],
+        watch: [StormAnalysis],
+        baselines: [String: UInt64]
+    ) -> [DPPortSnapshot] {
+        guard !watch.isEmpty else { return ports }
+        let keys = Set(watch.map(\.portKey))
+        let names = Set(watch.compactMap(\.productName))
+        return ports.filter { port in
+            if keys.contains(port.portKey) { return true }
+            guard baselines[port.portKey] == nil, let name = port.productName else { return false }
+            return names.contains(name)
+        }
+    }
+
+    /// Post-action check (Mode A) of the watched ports against `baselines`.
+    /// A port missing from `baselines` appeared after the baseline, so all of its events are new.
+    static func analyzeSince(
+        ports: [DPPortSnapshot],
+        baselines: [String: UInt64],
+        watch: [StormAnalysis],
+        minNewBursts: Int = 2,
+        timebase: mach_timebase_info_data_t? = nil
+    ) -> [StormAnalysis] {
+        portsToWatch(ports, watch: watch, baselines: baselines).map { port in
+            analyze(
+                port: port,
+                sinceEventTime: max(1, baselines[port.portKey] ?? 1),
+                minNewBursts: minNewBursts,
+                timebase: timebase
+            )
+        }
+    }
+
+    /// Keeps the wake candidates that are still live: at least one new double-IRQ pair since the
+    /// candidate was flagged. A stale or one-off burst produces none; a stuck wake repeats every ≤5.01 s.
+    /// A candidate whose port has disappeared is not confirmed.
+    static func confirmStorms(
+        candidates: [StormAnalysis],
+        in ports: [DPPortSnapshot],
+        timebase: mach_timebase_info_data_t? = nil
+    ) -> [StormAnalysis] {
+        candidates.compactMap { candidate in
+            guard let port = ports.first(where: { $0.portKey == candidate.portKey }) else { return nil }
+            let followUp = analyze(
+                port: port,
+                sinceEventTime: max(1, candidate.lastEventTime),
+                minNewBursts: 1,
+                timebase: timebase
+            )
+            guard followUp.storm else { return nil }
+            return StormAnalysis(
+                storm: true,
+                portName: candidate.portName,
+                productName: candidate.productName,
+                maxWidth: candidate.maxWidth,
+                maxHeight: candidate.maxHeight,
+                reason: "\(candidate.reason)+repeating(\(followUp.doublePairOffsetsSec.count) new)",
+                irqCount: candidate.irqCount,
+                doublePairOffsetsSec: candidate.doublePairOffsetsSec,
+                lastEventTime: followUp.lastEventTime,
+                registryID: followUp.registryID
+            )
         }
     }
 }
