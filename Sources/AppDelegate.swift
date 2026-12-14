@@ -4,7 +4,7 @@ import Darwin
 import Foundation
 import ServiceManagement
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     private var statusItem: NSStatusItem?
     private var statusMenuItem: NSMenuItem?
     private var autoRecoverMenuItem: NSMenuItem?
@@ -26,9 +26,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private let prefs = UserDefaults(suiteName: "com.hdmi-wake-guard.agent") ?? .standard
     private let soundPrefKey = "soundOnRecovery"
+    private let autoRecoverPrefKey = "autoRecoverEnabled"
     private let logURL: URL
     private let workQueue = DispatchQueue(label: "com.hdmi-wake-guard.work", qos: .userInitiated)
     private let stateLock = NSLock()
+    private let logLock = NSLock()
+    private let logDateFormatter: ISO8601DateFormatter = {
+        let df = ISO8601DateFormatter()
+        df.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return df
+    }()
+
+    /// Ignore manual triggers for this long after an active recovery finishes (queued double presses).
+    private let manualCooldownSeconds = 5.0
 
     private var autoRecoverEnabled = true
     private var soundOnRecovery = false
@@ -37,8 +47,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastRecoveryFinished: Date = .distantPast
     private var lastManualTrigger: Date = .distantPast
 
+    // Only touched on workQueue.
     private var pendingCheck1: DispatchWorkItem?
     private var pendingCheck2: DispatchWorkItem?
+    private var pendingConfirm: DispatchWorkItem?
 
     override init() {
         let logsDir = FileManager.default.homeDirectoryForCurrentUser
@@ -46,13 +58,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
         self.logURL = logsDir.appendingPathComponent("hdmi-wake-guard.log")
         self.soundOnRecovery = prefs.bool(forKey: soundPrefKey)
+        self.autoRecoverEnabled = (prefs.object(forKey: autoRecoverPrefKey) as? Bool) ?? true
         super.init()
     }
 
+    /// Thread-safe: called from the main thread and from workQueue.
     func log(_ message: String) {
-        let df = ISO8601DateFormatter()
-        df.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let line = "[\(df.string(from: Date()))] \(message)\n"
+        logLock.lock()
+        defer { logLock.unlock() }
+
+        let line = "[\(logDateFormatter.string(from: Date()))] \(message)\n"
         guard let data = line.data(using: .utf8) else { return }
 
         // Keep log bounded (~256 KB max)
@@ -129,7 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let ports = StormDetector.readExternalPorts()
         let desc = ports.map { "\($0.productName ?? $0.portName)" }.joined(separator: ", ")
-        log("hdmi-wake-guard v\(appVersion) started (mode=\(isBundledApp ? "app" : "cli"), auto-recover=ON, sound=\(soundOnRecovery ? "ON" : "OFF"), hotkey=⌃⌥⌘R, external ports: \(desc.isEmpty ? "none" : desc))")
+        log("hdmi-wake-guard v\(appVersion) started (mode=\(isBundledApp ? "app" : "cli"), auto-recover=\(autoRecoverEnabled ? "ON" : "OFF"), sound=\(soundOnRecovery ? "ON" : "OFF"), hotkey=⌃⌥⌘R, external ports: \(desc.isEmpty ? "none" : desc))")
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -282,14 +297,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let menu = NSMenu()
         menu.delegate = self
-        let statusEntry = NSMenuItem(title: "Watching wakes • Auto-recover ON", action: nil, keyEquivalent: "")
+        let statusEntry = NSMenuItem(title: "Watching wakes • Auto-recover \(autoRecoverEnabled ? "ON" : "OFF")", action: nil, keyEquivalent: "")
         statusEntry.isEnabled = false
         menu.addItem(statusEntry)
         self.statusMenuItem = statusEntry
 
         let toggleItem = NSMenuItem(title: "Auto-Recover Stuck HDMI Wake", action: #selector(menuToggleAutoRecover), keyEquivalent: "")
         toggleItem.target = self
-        toggleItem.state = .on
+        toggleItem.state = autoRecoverEnabled ? .on : .off
         menu.addItem(toggleItem)
         self.autoRecoverMenuItem = toggleItem
 
@@ -391,78 +406,182 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func scheduleChecks(source: String, delay1: Double, delay2: Double) {
-        stateLock.lock()
-        let suppressed = isRecovering || Date() < suppressWakeUntil || !autoRecoverEnabled
-        stateLock.unlock()
-        if suppressed { return }
+        // Check and confirm work items are only created, run and cancelled on workQueue.
+        workQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let suppressed = self.isRecovering || Date() < self.suppressWakeUntil || !self.autoRecoverEnabled
+            self.stateLock.unlock()
+            if suppressed { return }
 
-        pendingCheck1?.cancel()
-        pendingCheck2?.cancel()
+            self.cancelPendingChecks()
 
-        let c1 = DispatchWorkItem { [weak self] in
-            self?.checkAndRecoverIfStorming(trigger: "\(source)+\(delay1)s")
+            let c1 = DispatchWorkItem { [weak self] in
+                self?.checkForStorm(trigger: "\(source)+\(delay1)s")
+            }
+            let c2 = DispatchWorkItem { [weak self] in
+                self?.checkForStorm(trigger: "\(source)+\(delay2)s")
+            }
+            self.pendingCheck1 = c1
+            self.pendingCheck2 = c2
+
+            self.workQueue.asyncAfter(deadline: .now() + delay1, execute: c1)
+            self.workQueue.asyncAfter(deadline: .now() + delay2, execute: c2)
         }
-        let c2 = DispatchWorkItem { [weak self] in
-            self?.checkAndRecoverIfStorming(trigger: "\(source)+\(delay2)s")
-        }
-        pendingCheck1 = c1
-        pendingCheck2 = c2
-
-        workQueue.asyncAfter(deadline: .now() + delay1, execute: c1)
-        workQueue.asyncAfter(deadline: .now() + delay2, execute: c2)
     }
 
-    private func checkAndRecoverIfStorming(trigger: String) {
-        stateLock.lock()
-        let skip = !autoRecoverEnabled || isRecovering || Date().timeIntervalSince(lastRecoveryFinished) < 90.0
-        stateLock.unlock()
-        if skip { return }
+    /// workQueue only.
+    private func cancelPendingChecks() {
+        pendingCheck1?.cancel()
+        pendingCheck1 = nil
+        pendingCheck2?.cancel()
+        pendingCheck2 = nil
+        pendingConfirm?.cancel()
+        pendingConfirm = nil
+    }
 
-        let analyses = StormDetector.scanAllPorts()
-        let stormingPorts = analyses.filter { $0.storm }
-        guard !stormingPorts.isEmpty else {
-            return
+    private func autoRecoveryBlocked() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return !autoRecoverEnabled || isRecovering || Date().timeIntervalSince(lastRecoveryFinished) < 90.0
+    }
+
+    /// Wake check (workQueue). A storm signature is only a candidate: it can be a single self-resolving
+    /// retry or a one-off burst. Recovery starts only if the storm is still repeating a few seconds later.
+    /// Ports whose display(s) run at or below 340 MHz are ignored before cancelling `pendingCheck2` so a
+    /// noisy low-bandwidth monitor can't starve a late stuck wake on a second high-bandwidth monitor.
+    private func checkForStorm(trigger: String) {
+        if autoRecoveryBlocked() { return }
+        guard pendingConfirm == nil else { return }
+
+        let rawCandidates = StormDetector.scanAllPorts().filter { $0.storm }
+        guard !rawCandidates.isEmpty else { return }
+
+        let filtered = RecoveryEngine.filterAutoRecoveryCandidates(rawCandidates)
+        if !filtered.skippedLowBandwidth.isEmpty {
+            let names = filtered.skippedLowBandwidth.map(\.label).joined(separator: ", ")
+            log("Ignoring storm signature [\(trigger)] on \(names): display at or below 340 MHz HDMI 2.0 scrambling threshold (use ⌃⌥⌘R to bounce manually)")
         }
+        guard !filtered.eligible.isEmpty else { return }
 
         pendingCheck1?.cancel()
         pendingCheck2?.cancel()
-        let summary = stormingPorts
-            .map { "\($0.productName ?? $0.portName): \($0.reason) pairs=\($0.doublePairOffsetsSec)" }
+        scheduleConfirmation(candidates: filtered.eligible, trigger: trigger, allowFollowUp: true)
+    }
+
+    private func scheduleConfirmation(candidates: [StormAnalysis], trigger: String, allowFollowUp: Bool) {
+        let wait = StormDetector.repeatWindowSeconds
+        log("Storm signature [\(trigger)] on \(describe(candidates)); checking that it repeats over the next \(wait)s")
+        let confirm = DispatchWorkItem { [weak self] in
+            self?.confirmAndRecover(candidates: candidates, trigger: trigger, allowFollowUp: allowFollowUp)
+        }
+        pendingConfirm = confirm
+        workQueue.asyncAfter(deadline: .now() + wait, execute: confirm)
+    }
+
+    private func confirmAndRecover(candidates: [StormAnalysis], trigger: String, allowFollowUp: Bool) {
+        pendingConfirm = nil
+        if autoRecoveryBlocked() { return }
+
+        let currentPorts = StormDetector.readExternalPorts()
+        let confirmed = StormDetector.confirmStorms(candidates: candidates, in: currentPorts)
+        if !confirmed.isEmpty {
+            log("STORM DETECTED [\(trigger)] on \(describe(confirmed))")
+            guard beginRecovery() else { return }
+            let outcome = performRecovery(stormingPorts: confirmed, manual: false)
+            if case .skipped = outcome {
+                // Fall through to allowFollowUp in case another port started storming after check2 was cancelled.
+            } else {
+                return
+            }
+        } else {
+            log("Storm signature on \(candidates.map(\.label).joined(separator: ", ")) did not repeat; no recovery needed")
+        }
+
+        // If another eligible port (not in `candidates`) started storming while we waited (e.g. a late pair at
+        // +7–9s on a second monitor after cancelling check2), give it one confirmation pass so it isn't missed.
+        if allowFollowUp && !autoRecoveryBlocked() {
+            let checkedKeys = Set(candidates.map(\.portKey))
+            let now = mach_absolute_time()
+            let rawLate = currentPorts
+                .filter { !checkedKeys.contains($0.portKey) }
+                .map { StormDetector.analyze(port: $0, nowTicks: now) }
+                .filter { $0.storm }
+            let filteredLate = RecoveryEngine.filterAutoRecoveryCandidates(rawLate)
+            if !filteredLate.skippedLowBandwidth.isEmpty {
+                let names = filteredLate.skippedLowBandwidth.map(\.label).joined(separator: ", ")
+                log("Ignoring storm signature [\(trigger)+followup] on \(names): display at or below 340 MHz HDMI 2.0 scrambling threshold (use ⌃⌥⌘R to bounce manually)")
+            }
+            if !filteredLate.eligible.isEmpty {
+                scheduleConfirmation(candidates: filteredLate.eligible, trigger: "\(trigger)+followup", allowFollowUp: false)
+            }
+        }
+    }
+
+    private func describe(_ ports: [StormAnalysis]) -> String {
+        ports
+            .map { "\($0.label): \($0.reason) pairs=\($0.doublePairOffsetsSec)" }
             .joined(separator: "; ")
-        log("STORM DETECTED [\(trigger)] on \(summary)")
-        executeRecovery(stormingPorts: stormingPorts, manual: false)
     }
 
     private func triggerManualRecovery(source: String) {
         let now = Date()
+        var ignoreReason: String?
         stateLock.lock()
-        let tooSoon = now.timeIntervalSince(lastManualTrigger) < 2.0
-        if !tooSoon { lastManualTrigger = now }
+        // Key repeat or a double click within 2s is dropped silently.
+        let debounced = now.timeIntervalSince(lastManualTrigger) < 2.0
+        if !debounced {
+            lastManualTrigger = now
+        }
+        if debounced {
+            // nothing
+        } else if isRecovering {
+            ignoreReason = "a recovery is already running"
+        } else if now.timeIntervalSince(lastRecoveryFinished) < manualCooldownSeconds {
+            ignoreReason = "a recovery just finished"
+        } else {
+            // Reserve the recovery now, so a second trigger can't queue up behind this one.
+            isRecovering = true
+            suppressWakeUntil = now.addingTimeInterval(35.0)
+        }
         stateLock.unlock()
-        if tooSoon { return }
 
+        if debounced { return }
+        if let reason = ignoreReason {
+            log("Manual recovery (\(source)) ignored: \(reason)")
+            return
+        }
         log("Manual recovery triggered (\(source))")
         workQueue.async { [weak self] in
             guard let self = self else { return }
-            self.executeRecovery(stormingPorts: [], manual: true)
+            self.cancelPendingChecks()
+            self.performRecovery(stormingPorts: [], manual: true)
         }
     }
 
-    private func executeRecovery(stormingPorts: [StormAnalysis], manual: Bool) {
+    /// Marks a recovery as running; false if one already is.
+    private func beginRecovery() -> Bool {
         stateLock.lock()
-        if isRecovering {
-            stateLock.unlock()
-            return
-        }
+        defer { stateLock.unlock() }
+        if isRecovering { return false }
         isRecovering = true
         suppressWakeUntil = Date().addingTimeInterval(35.0)
-        stateLock.unlock()
+        return true
+    }
 
+    /// Runs a recovery already reserved by `beginRecovery` or `triggerManualRecovery` (workQueue).
+    @discardableResult
+    private func performRecovery(stormingPorts: [StormAnalysis], manual: Bool) -> RecoveryOutcome {
+        var didAct = false
         defer {
             stateLock.lock()
             isRecovering = false
-            lastRecoveryFinished = Date()
-            suppressWakeUntil = Date().addingTimeInterval(15.0)
+            if didAct {
+                lastRecoveryFinished = Date()
+                suppressWakeUntil = Date().addingTimeInterval(15.0)
+            } else {
+                suppressWakeUntil = .distantPast
+            }
             stateLock.unlock()
         }
 
@@ -470,10 +589,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let outcome = RecoveryEngine.runRecovery(
             stormingPorts: stormingPorts,
             manual: manual,
-            onBeforeStep2: { [weak self] in
-                self?.stateLock.lock()
-                self?.suppressWakeUntil = Date().addingTimeInterval(25.0)
-                self?.stateLock.unlock()
+            shouldContinueToStep2: { [weak self] in
+                guard let self = self else { return false }
+                self.stateLock.lock()
+                defer { self.stateLock.unlock() }
+                guard self.autoRecoverEnabled else { return false }
+                self.suppressWakeUntil = Date().addingTimeInterval(25.0)
+                return true
             },
             log: { [weak self] msg in self?.log(msg) }
         )
@@ -484,23 +606,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         stateLock.lock()
         let playChime = soundOnRecovery
+        let autoOn = autoRecoverEnabled
         stateLock.unlock()
 
         switch outcome {
         case .recoveredStep1:
+            didAct = true
             updateMenuStatus("Recovered via mode bounce at \(stamp)")
             if playChime { playSystemSound("/System/Library/Sounds/Glass.aiff") }
         case .recoveredStep2:
+            didAct = true
             updateMenuStatus("Recovered via DP cycle at \(stamp)")
             if playChime { playSystemSound("/System/Library/Sounds/Glass.aiff") }
         case .skipped(let details):
             log("Recovery skipped: \(details)")
-            updateMenuStatus("Watching wakes • Auto-recover \(autoRecoverEnabled ? "ON" : "OFF")")
+            updateMenuStatus("Watching wakes • Auto-recover \(autoOn ? "ON" : "OFF")")
         case .failed(let details):
+            didAct = true
             log("Recovery failed: \(details)")
             updateMenuStatus("Last recovery failed at \(stamp)")
             if playChime { playSystemSound("/System/Library/Sounds/Basso.aiff") }
         }
+        return outcome
     }
 
     private func playSystemSound(_ path: String) {
@@ -513,10 +640,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stateLock.lock()
         autoRecoverEnabled.toggle()
         let on = autoRecoverEnabled
+        let recovering = isRecovering
         stateLock.unlock()
+        prefs.set(on, forKey: autoRecoverPrefKey)
         autoRecoverMenuItem?.state = on ? .on : .off
-        updateMenuStatus("Watching wakes • Auto-recover \(on ? "ON" : "OFF")")
+        if !recovering {
+            updateMenuStatus("Watching wakes • Auto-recover \(on ? "ON" : "OFF")")
+        }
         log("Auto-recover toggled -> \(on ? "ON" : "OFF")")
+        if !on {
+            workQueue.async { [weak self] in self?.cancelPendingChecks() }
+        }
     }
 
     @objc private func menuToggleSound() {
@@ -530,6 +664,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if on {
             playSystemSound("/System/Library/Sounds/Glass.aiff")
         }
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(menuRecoverNow) {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return !isRecovering
+        }
+        return true
     }
 
     func menuWillOpen(_ menu: NSMenu) {
