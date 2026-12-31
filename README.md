@@ -2,14 +2,14 @@
 
 **Automatically fixes external HDMI monitors that stay black when your Apple Silicon Mac wakes from sleep—no more unplugging cables or switching ports.**
 
-If you use an Apple Silicon Mac (M1 / M2 / M3 / M4—especially a MacBook in closed-lid clamshell mode with a Thunderbolt or USB-C dock) and your external HDMI monitor randomly wakes up to a black screen even though your Mac is awake, `hdmi-wake-guard` fixes it automatically in the background.
+If you use an Apple Silicon Mac (M1 / M2 / M3 / M4 / M5—especially a MacBook in closed-lid clamshell mode with a Thunderbolt or USB-C dock) and your external HDMI monitor randomly wakes up to a black screen even though your Mac is awake, `hdmi-wake-guard` fixes it automatically in the background.
 
 ![How hdmi-wake-guard fixes black screens automatically](docs/how-it-works.png)
 
 - **Silent on normal wakes** — does nothing when your monitor wakes up normally (zero flicker, no constant background polling).
 - **Works even on the lock screen** — recovers automatically before you unlock or touch a cable.
 - **No moved windows (where supported)** — bounces refresh rate at your exact resolution first so windows stay put; automatically falls back to a quick resolution bounce on single-refresh-rate monitors.
-- **Simple & transparent** — ~1,400 lines of plain Swift, zero third-party libraries, zero network access, and no special macOS Accessibility or Screen Recording permissions required ([security details](SECURITY.md)).
+- **Simple & transparent** — ~2,400 lines of plain Swift, zero third-party libraries, zero network access, and no special macOS Accessibility or Screen Recording permissions required ([security details](SECURITY.md)).
 
 ---
 
@@ -43,11 +43,11 @@ Once you see **`Installed and started com.hdmi-wake-guard.agent`**, you can clos
 ![Menu bar icon and dropdown preview](docs/menubar-preview.png)
 
 ### Quick Controls
-- **Automatic mode (default):** Just use your Mac normally. Next time your HDMI monitor gets stuck black on wake, wait ~8–10 seconds and it should recover on its own.
-- **Manual shortcut:** Press **`⌃⌥⌘R`** *(Control + Option + Command + R)*—or click **Recover Display Now** in the menu bar—to trigger a quick refresh-rate bounce anytime *(macOS disables global shortcuts on the lock screen, where only automatic recovery runs)*.
+- **Automatic mode (default):** Just use your Mac normally. Next time your HDMI monitor gets stuck black on wake, wait ~14–15 seconds (detection + 5.5 s repeat check + 2.5 s mode bounce) and it should recover on its own.
+- **Manual shortcut:** Press **`⌃⌥⌘R`** *(Control + Option + Command + R)*—or click **Recover Display Now** in the menu bar—to bounce all external displays anytime without locking your screen *(macOS disables global shortcuts on the lock screen, where only automatic recovery runs)*.
 - **Optional recovery chime:** Click the menu bar icon and check **Sound on Recovery** (off by default) to hear a short chime whenever a recovery completes.
 - **Start at Login:** Check **Start at Login** in the menu bar if you installed the `.app` *(the Terminal `make install` method starts at login automatically)*.
-- **Pause anytime:** Click the menu bar icon and uncheck **Auto-Recover Stuck HDMI Wake**.
+- **Pause anytime:** Click the menu bar icon and uncheck **Auto-Recover Stuck HDMI Wake** *(remembered across restarts)*.
 
 ---
 
@@ -75,7 +75,7 @@ See [CHANGELOG.md](CHANGELOG.md) for what’s new.
 ## Is This Right for My Setup?
 
 This helps most if:
-- You’re on an **Apple Silicon Mac** (`M1` / `M2` / `M3` / `M4`)
+- You’re on an **Apple Silicon Mac** (`M1` / `M2` / `M3` / `M4` / `M5`)
 - You’re connected to a high-resolution **HDMI monitor** (e.g., 4K @ 60 Hz, 3840×1600 @ 60–85 Hz, 5120×1440 @ 60 Hz) through a **Thunderbolt or USB-C dock / adapter** (Plugable, CalDigit, Anker, OWC, Satechi, Dell, etc.)
 - The monitor intermittently stays black on wake while your Mac is clearly awake (keyboard lights up, audio plays, or opening the laptop lid works)
 
@@ -91,7 +91,7 @@ This helps most if:
    make build
    ./build/hdmi-wake-guard --check
    ```
-   If it prints `storm=true`, this tool directly targets your failure mode.
+   If it prints `storm ACTIVE (still repeating)` (exit code 2), this tool directly targets your failure mode.
 
 </details>
 
@@ -102,6 +102,7 @@ This helps most if:
 | Mac | Dock / Adapter | Bridge Chip (`BranchDeviceID`) | Monitor & Mode | Auto-Recovery Result |
 |---|---|---|---|---|
 | MacBook Pro 14" (M4 Pro) | Plugable TBT4-UD5 | Parade `186GA1` (PS186) | Dell Alienware AW3821DW (`3840×1600 @ 85 Hz` HDMI 2.0) | Verified — Step 1 (`85→30→85 Hz`) recovers even on lock screen |
+| MacBook Pro (M5 Pro) | Dell WD19TB | Active DP→HDMI / USB-C→HDMI | LG UltraGear (`2560×1440 @ 120 Hz`) + LG 27GL850 (`2560×1440 @ 60 Hz`) | Verified — Step 1 (`120→60→120 Hz`) auto-recovers UltraGear; 27GL850 skipped on auto (`≤340 MHz`), bounces cleanly via `⌃⌥⌘R` |
 
 **Using a different dock, adapter, or monitor?** Open a **[Compatibility Report](https://github.com/jbelanger/hdmi-wake-guard/issues/new?template=compatibility-report.md)** with your dock/monitor and `--check` output to help expand this table!
 
@@ -129,23 +130,23 @@ Captured directly from `AppleDCPDPTXRemotePortUFP` (`M4 Pro` + `Plugable TBT4-UD
 | **Retry storm (double `IRQ`, ~11 ms apart)** | None | `+4.73s`, `+8.24s`, `+11.84s`, `+15.65s`, `+19.86s`, then **every `5.01 s` indefinitely** | None — storm stops, video returns |
 
 ### Two-step recovery pipeline
-`hdmi-wake-guard` listens for `screensDidWakeNotification` / `didWakeNotification` and reads `AppleDCPDPTXRemotePortUFP` directly via native `IOKit` at `+5.5 s` and `+9.5 s`:
+`hdmi-wake-guard` listens for `screensDidWakeNotification` / `didWakeNotification`, reads `AppleDCPDPTXRemotePortUFP` directly via native `IOKit` at `+5.5 s` and `+9.5 s` (ignoring stale pairs older than 30 s and skipping displays running at or below the 340 MHz HDMI 2.0 scrambling threshold), and waits **5.5 s** to confirm the storm is still repeating before acting:
 
 1. **Step 1 — Cross-340 MHz mode bounce (e.g., `85 Hz → 30 Hz → 85 Hz`, with resolution fallback):**
-   - Temporarily switches the storming external display(s) to their lowest refresh rate at **identical logical + pixel resolution** (`< 340 MHz` pixel clock, turning HDMI 2.0 SCDC scrambling and 1:40 TMDS clock ratio **OFF**) for 2.5 s, then restores the original mode (forcing a fresh SCDC scrambling **ON** / 1:40 clock commit).
-   - If a display exposes only one refresh rate at its current resolution, Step 1 automatically falls back to a lower standard CEA/VESA hardware timing (such as `1920×1080` or `1280×720`) for 2.5 s and restores the original mode.
+   - Temporarily switches the storming external display(s) to a lower refresh rate at **identical logical + pixel resolution** that drops the estimated pixel clock at or below **340 MHz** (turning HDMI 2.0 SCDC scrambling and 1:40 TMDS clock ratio **OFF** — preferring standard `~60 Hz`, else the highest PC rate `≥ 29 Hz` that crosses 340 MHz) for 2.5 s, then restores the original mode (forcing a fresh SCDC scrambling **ON** / 1:40 clock commit).
+   - If a display exposes no usable lower refresh rate at its current resolution, Step 1 falls back to a standard progressive CEA/VESA lower hardware timing (such as `1920×1080 @ 60 Hz` or `1280×720 @ 60 Hz`, avoiding PAL `50 Hz` and TV/interlaced modes) for 2.5 s and verifies the original mode restores cleanly.
    - Uses `CGCompleteDisplayConfiguration(..., .forSession)` so permanent display settings are never modified and **no windows move or resize** during refresh-rate bounces.
-   - Works even on the lock screen without dropping DisplayPort.
-2. **Step 2 fallback — DisplayPort link cycle:**
-   - Only runs if new double-IRQ pairs are still firing 6 s after Step 1 (or if no alternate refresh rate or resolution is available).
-   - Runs `pmset displaysleepnow` → 4.5 s → `caffeinate -u -t 5` to force a full `LaneCount = 0 → HBR3` link teardown and re-train.
+   - Works even on the lock screen without dropping DisplayPort. Manual recovery (`⌃⌥⌘R` / menu) bounces all external displays via Step 1 only and never escalates to Step 2.
+2. **Step 2 fallback (auto-recovery only) — DisplayPort link cycle:**
+   - Only runs if repeating double-IRQ bursts continue on the recovered port(s) after Step 1 (merging resync pairs within 1 s and giving a lone burst 5.5 s to repeat), or if Step 1 couldn't bounce an eligible port. Aborts cleanly if Auto-Recover is turned off mid-run.
+   - Runs `pmset displaysleepnow` → 4.5 s → `caffeinate -u -t 1` to force a full `LaneCount = 0 → HBR3` link teardown and re-train.
 3. **Safety cap:** Stops after one pass with a 90 s cooldown so it can never loop.
 
 ### Developer build, tests & CLI flags
 ```bash
 make test                          # Run StormDetector + RecoveryEngine unit tests
 make build                         # Compile build/hdmi-wake-guard
-./build/hdmi-wake-guard --check    # Print live DCP EventLog storm state (exit code 2 if storming)
+./build/hdmi-wake-guard --check    # Print display clocks, live DCP EventLog state, and 5.5s confirmation (exit code 2 if storm active)
 ./build/hdmi-wake-guard --bounce   # Run Step 1 mode bounce (refresh rate or resolution fallback) immediately
 ```
 

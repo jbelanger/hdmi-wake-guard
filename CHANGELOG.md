@@ -10,6 +10,22 @@ All notable changes to `hdmi-wake-guard` are documented here.
 
 ---
 
+## v1.1.3 — 2026-12-31
+
+### Added
+- **Live repeat confirmation before recovering:** When a wake check spots a double-IRQ storm signature, the app now waits 5.5 s to verify the storm is still repeating (and ignores stale pairs older than 30 s) before acting — eliminating false bounces on self-resolving single wake retries.
+- **340 MHz HDMI 2.0 scrambling threshold for auto-recovery:** Automatic wake recovery skips displays running at or below 340 MHz (e.g., 1440p @ 60 Hz, which cannot engage HDMI 2.0 SCDC scrambling) so noisy low-bandwidth monitors don't trigger false bounces or block recovery on a second high-bandwidth monitor. Manual recovery (`⌃⌥⌘R` / **Recover Display Now**) still bounces all external displays, including resolution fallback.
+- **Persisted Auto-Recover toggle & richer `--check`:** The **Auto-Recover Stuck HDMI Wake** menu preference is now saved across restarts and cancels pending checks / aborts Step 2 if disabled mid-run. `--check` now prints each external display's mode, estimated pixel clock, auto-recovery eligibility, and live 5.5 s confirmation result.
+
+### Fixed
+- **Never lock the screen on manual recovery:** Clicking **Recover Display Now** or pressing `⌃⌥⌘R` now runs only Step 1 (mode bounce) and never escalates to `pmset displaysleepnow` (fixes [#1](https://github.com/jbelanger/hdmi-wake-guard/issues/1)).
+- **Resolution fallback timing & restore reliability:** Resolution fallback now prefers standard `~60 Hz` over PAL `50 Hz` and avoids TV/interlaced/stretched timings. At restore time, the app re-queries fresh `CGDisplayMode` handles, verifies every bounced display returned to its original mode, retries stragglers individually (with `.forSession` re-commit after `CGDisplaySetDisplayMode`), and removes the global `CGRestorePermanentDisplayConfiguration()` call so other displays and tools like BetterDisplay are never reset (fixes [#1](https://github.com/jbelanger/hdmi-wake-guard/issues/1)).
+- **Cross-340 MHz Tier 1 refresh-rate selection:** Refresh-rate bounce now picks a lower rate that crosses at or below 340 MHz (`~60 Hz` first, else highest PC rate `≥ 29 Hz`, preserving CEA-861 `4K @ 30 Hz` modes even when flagged as TV timing), and only bounces upward on `≤ 340 MHz` displays.
+- **Scoped post-action checks & burst merging:** Ports are keyed by stable IOKit registry entry ID (with safe fallback if a service is recreated), post-recovery checks watch only the monitor(s) being recovered, back-to-back resync pairs within 1 s merge into a single burst, and a lone post-bounce burst gets 5.5 s to repeat before escalating to Step 2.
+- **Concurrency & UI hardening:** Prevented overlapping manual recoveries (greying out **Recover Display Now** while active) and made file logging thread-safe.
+
+---
+
 ## v1.1.2 — 2026-12-10
 
 ### Added
